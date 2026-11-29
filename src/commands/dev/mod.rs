@@ -56,6 +56,7 @@ use crate::{api, credentials, http};
 
 pub(crate) mod client;
 mod cron;
+mod livereload;
 mod log_shipper;
 pub(crate) mod module_meta;
 pub(crate) mod preview;
@@ -187,10 +188,13 @@ pub(crate) const DEFAULT_MODULE_PORT: u16 = 9080;
 
 // Inner-runner port layout, matching the retired dev-runner.sh: modules
 // bind sequentially from 18080 in go.work order, esbuild livereload
-// servers from 8089 (per web-enabled module), and the dev-proxy
-// multiplexes them on 8080 (host-published as 9080/9089).
+// servers from 8090 (per web-enabled module), the livereload hub fans their
+// beats into the ONE stream the console listens on (:8089, host-published as
+// 9089), and the dev-proxy multiplexes the modules on 8080 (host 9080).
 pub(crate) const INTERNAL_PORT_BASE: u16 = 18080;
-const LR_PORT_BASE: u16 = 8089;
+/// The console's single `EventSource` target (host 9089). Owned by the hub.
+const LR_HUB_PORT: u16 = 8089;
+const LR_PORT_BASE: u16 = LR_HUB_PORT + 1;
 pub(crate) const PROXY_PORT_DEFAULT: u16 = 8080;
 
 /// Route prefix multiplexing modules on one port. The proxy parses it off
@@ -959,6 +963,7 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
     let mut supervisors = Vec::new();
     let mut routes: HashMap<String, u16> = HashMap::new();
     let mut lr_port = LR_PORT_BASE;
+    let mut lr_upstreams: Vec<(String, u16)> = Vec::new();
 
     for (i, (m, module_id)) in ready.iter().enumerate() {
         let slug = m.dir.file_name().unwrap().to_string_lossy().to_string();
@@ -1031,6 +1036,9 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
             } else {
                 eprintln!("  {} {} web build (one-shot)", style("✓").green(), slug);
             }
+            if watch {
+                lr_upstreams.push((slug.clone(), lr_port));
+            }
             spawn_web_builder(
                 slug,
                 web_dir,
@@ -1049,6 +1057,13 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(PROXY_PORT_DEFAULT);
+    if !lr_upstreams.is_empty() {
+        // Best-effort: a taken :8089 only costs the browser auto-reload.
+        match livereload::spawn(LR_HUB_PORT, lr_upstreams, stop.clone()) {
+            Ok(p) => eprintln!("{} livereload hub on :{p} (all web modules)", ok_mark()),
+            Err(e) => eprintln!("{} livereload hub unavailable: {e:#}", style("!").yellow()),
+        }
+    }
     let route_count = routes.len();
     let check_routes = routes.clone();
     let proxy_port = proxy::spawn(proxy_port, routes)?;
