@@ -73,39 +73,7 @@ pub(crate) fn run(args: TransportsArgs) -> Result<()> {
     let client = http::client(Duration::from_secs(60))?;
     let mut creds = credentials::load_or_login_hint()?;
 
-    // Resolve the ref first: the status endpoint resolves the app's tenant
-    // schema from a UUID, so a slug 404s there and would read as "no such
-    // app" rather than "pass the id".
-    let app = match credentials::with_refresh_retry(&mut creds, |token| {
-        api::get_app(&client, &apps_base, token, &args.app)
-    }) {
-        Ok(Some(app)) => app,
-        Ok(None) => return Err(app_not_visible(&args.app)),
-        Err(ApiError::Unauthenticated) => return Err(session_expired()),
-        Err(e) => return Err(e.into()),
-    };
-
-    let statuses = match credentials::with_refresh_retry(&mut creds, |token| {
-        api::list_app_module_status(&client, &dispatch_base, token, &app.id)
-    }) {
-        Ok(Some(rows)) => rows,
-        Ok(None) => return Err(app_not_visible(&args.app)),
-        Err(ApiError::Unauthenticated) => return Err(session_expired()),
-        Err(e) => return Err(e.into()),
-    };
-
-    // The install list carries the slug and the pinned version; the status
-    // list carries what that pin is serving. Neither alone answers the
-    // question, so they are joined on the module id.
-    let installs = match credentials::with_refresh_retry(&mut creds, |token| {
-        api::list_app_installs(&client, &apps_base, token, &app.id)
-    }) {
-        Ok(rows) => rows,
-        Err(ApiError::Unauthenticated) => return Err(session_expired()),
-        Err(e) => return Err(e.into()),
-    };
-
-    let rows = join(statuses, installs);
+    let (app, rows) = collect(&client, &apps_base, &dispatch_base, &mut creds, &args.app)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -122,6 +90,54 @@ pub(crate) fn run(args: TransportsArgs) -> Result<()> {
 
     print_table(&app.slug, &rows);
     Ok(())
+}
+
+/// Resolve `app_ref`, then read and join what its modules are serving.
+fn collect(
+    client: &reqwest::blocking::Client,
+    apps_base: &str,
+    dispatch_base: &str,
+    creds: &mut credentials::Credentials,
+    app_ref: &str,
+) -> Result<(api::App, Vec<Row>)> {
+    // Resolve the ref first: the status endpoint resolves the app's tenant
+    // schema from a UUID, so a slug 404s there and would read as "no such
+    // app" rather than "pass the id".
+    let app = match credentials::with_refresh_retry(creds, |token| {
+        api::get_app(client, apps_base, token, app_ref)
+    }) {
+        Ok(Some(app)) => app,
+        Ok(None) => return Err(app_not_visible(app_ref)),
+        Err(ApiError::Unauthenticated) => return Err(session_expired()),
+        Err(e) => return Err(e.into()),
+    };
+
+    // 🔴 A 404 HERE IS NOT "APP NOT VISIBLE": the lookup above just found it.
+    // The status endpoint gates on its own membership check, which an
+    // org-owned app (no app_members row) can fail while the app list and
+    // `get_app` serve it (T168: twkpa-edu). Say which call refused.
+    let statuses = match credentials::with_refresh_retry(creds, |token| {
+        api::list_app_module_status(client, dispatch_base, token, &app.id)
+    }) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return Err(status_refused(&app)),
+        Err(ApiError::Unauthenticated) => return Err(session_expired()),
+        Err(e) => return Err(e.into()),
+    };
+
+    // The install list carries the slug and the pinned version; the status
+    // list carries what that pin is serving. Neither alone answers the
+    // question, so they are joined on the module id.
+    let installs = match credentials::with_refresh_retry(creds, |token| {
+        api::list_app_installs(client, apps_base, token, &app.id)
+    }) {
+        Ok(rows) => rows,
+        Err(ApiError::Unauthenticated) => return Err(session_expired()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let rows = join(statuses, installs);
+    Ok((app, rows))
 }
 
 /// Join the two lists on module id and order the result DETERMINISTICALLY.
@@ -225,6 +241,18 @@ fn app_not_visible(app_ref: &str) -> anyhow::Error {
         "app '{app_ref}' is not visible to this account — it does not exist, or you are not a \
          member of it. The platform answers both the same way on purpose, so this cannot tell \
          you which."
+    )
+}
+
+fn status_refused(app: &api::App) -> anyhow::Error {
+    anyhow!(
+        "found app '{}' ({}), but the module status endpoint \
+         (GET /v1/dispatch/apps/{}/modules/status) answered 404 for this account. The app is \
+         visible to you, so this is likely a platform problem (its membership check differs \
+         from the app lookup's) — report it with the app id.",
+        app.slug,
+        app.id,
+        app.id
     )
 }
 
@@ -390,6 +418,108 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("twkpa-edu"), "{err}");
+    }
+
+    const APP_ID: &str = "0b6f2a4e-0000-4000-8000-000000000168";
+
+    fn creds() -> credentials::Credentials {
+        credentials::Credentials {
+            access_token: "AT".to_string(),
+            refresh_token: "RT".to_string(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3600),
+        }
+    }
+
+    fn mock_get_app(server: &mut mockito::Server, app_ref: &str, status: usize) -> mockito::Mock {
+        let m = server
+            .mock("GET", format!("/v1/apps/{app_ref}").as_str())
+            .match_header("authorization", "Bearer AT")
+            .with_status(status);
+        if status == 200 {
+            m.with_body(format!(
+                r#"{{"id":"{APP_ID}","name":"TWKPA Edu","slug":"twkpa-edu","owner_id":""}}"#
+            ))
+            .create()
+        } else {
+            m.with_body(r#"{"error":{"code":"not_found","message":"app not found"}}"#)
+                .create()
+        }
+    }
+
+    fn collect_from(server: &mockito::Server, app_ref: &str) -> Result<(api::App, Vec<Row>)> {
+        let client = http::client(Duration::from_secs(15)).expect("client");
+        collect(&client, &server.url(), &server.url(), &mut creds(), app_ref)
+    }
+
+    /// T168: a slug the account can see resolves through `get_app`, and every
+    /// later call is addressed by the resolved UUID — never the slug.
+    #[test]
+    fn a_visible_slug_resolves_and_reports_its_modules() {
+        let mut server = mockito::Server::new();
+        let _app = mock_get_app(&mut server, "twkpa-edu", 200);
+        let _status = server
+            .mock(
+                "GET",
+                format!("/v1/dispatch/apps/{APP_ID}/modules/status").as_str(),
+            )
+            .with_status(200)
+            .with_body(
+                r#"[{"moduleId":"m-quiz","tunnelOnline":false,"deployStatus":"active","servingVersion":"1.0.0","installs":1}]"#,
+            )
+            .create();
+        let _installs = server
+            .mock("GET", format!("/v1/apps/{APP_ID}/installs").as_str())
+            .with_status(200)
+            .with_body(
+                r#"{"installs":[{"moduleId":"m-quiz","slug":"quiz-core","installedVersion":"1.0.0","serving":"deployed"}]}"#,
+            )
+            .create();
+
+        let (app, rows) = collect_from(&server, "twkpa-edu").expect("a visible slug resolves");
+        assert_eq!(app.id, APP_ID);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].slug, "quiz-core");
+        assert_eq!(rows[0].serving, "1.0.0");
+    }
+
+    /// T168 / #158: the app lookup found the app, then the status endpoint
+    /// 404'd (an org-owned app has no app_members row, the dispatch gate's
+    /// only membership source). That must NOT read as "not visible".
+    #[test]
+    fn a_found_app_whose_status_404s_is_not_reported_as_not_visible() {
+        let mut server = mockito::Server::new();
+        let _app = mock_get_app(&mut server, "twkpa-edu", 200);
+        let _status = server
+            .mock(
+                "GET",
+                format!("/v1/dispatch/apps/{APP_ID}/modules/status").as_str(),
+            )
+            .with_status(404)
+            .with_body(r#"{"error":{"code":"not_found","message":"app not found"}}"#)
+            .create();
+
+        let err = collect_from(&server, "twkpa-edu")
+            .expect_err("a status 404 is an error")
+            .to_string();
+        assert!(!err.contains("not visible"), "{err}");
+        assert!(err.contains("found app 'twkpa-edu'"), "{err}");
+        assert!(
+            err.contains(APP_ID),
+            "the message must name the app id: {err}"
+        );
+        assert!(err.contains("module status endpoint"), "{err}");
+    }
+
+    /// The first arm keeps its text: an app the lookup cannot find is the one
+    /// case "not visible" is true of.
+    #[test]
+    fn an_app_the_lookup_cannot_find_is_reported_as_not_visible() {
+        let mut server = mockito::Server::new();
+        let _app = mock_get_app(&mut server, "nope", 404);
+        let err = collect_from(&server, "nope")
+            .expect_err("a lookup 404 is an error")
+            .to_string();
+        assert_eq!(err, app_not_visible("nope").to_string());
     }
 
     /// --app is required: an app-scoped report that defaulted to some app
