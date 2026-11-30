@@ -19,6 +19,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::api::{self, ApiError};
+use crate::credentials::{self, Credentials};
 use crate::http;
 
 use super::deploy::{deploy_error_hint, verify_operation_release_receipt};
@@ -108,7 +109,7 @@ enum UploadError {
 pub(crate) fn ship_artifact(
     api_client: &Client,
     apps_base: &str,
-    access_token: &str,
+    creds: &mut Credentials,
     module_id: &str,
     version_ref: &str,
     zip_path: &Path,
@@ -118,7 +119,7 @@ pub(crate) fn ship_artifact(
     ship_artifact_with_cap(
         api_client,
         apps_base,
-        access_token,
+        creds,
         module_id,
         version_ref,
         zip_path,
@@ -142,7 +143,7 @@ pub(crate) fn packaged_size(zip_path: &Path) -> Result<u64> {
 fn ship_artifact_with_cap(
     api_client: &Client,
     apps_base: &str,
-    access_token: &str,
+    creds: &mut Credentials,
     module_id: &str,
     version_ref: &str,
     zip_path: &Path,
@@ -168,13 +169,15 @@ fn ship_artifact_with_cap(
     let prepared = with_spinner(
         "Preparing artifact upload…",
         || -> Result<PrepareOutcome> {
-            let upload = match api::create_module_artifact_upload(
-                api_client,
-                apps_base,
-                access_token,
-                module_id,
-                version_ref,
-            ) {
+            let upload = match credentials::with_refresh_retry(creds, |token| {
+                api::create_module_artifact_upload(
+                    api_client,
+                    apps_base,
+                    token,
+                    module_id,
+                    version_ref,
+                )
+            }) {
                 Ok(upload) => upload,
                 Err(error) if storage_unconfigured(&error) => {
                     return Ok(PrepareOutcome::StorageUnconfigured);
@@ -218,7 +221,9 @@ fn ship_artifact_with_cap(
     }
 
     let finalized = match with_spinner("Finalizing artifact…", || {
-        api::finalize_module_artifact(api_client, apps_base, access_token, module_id, version_ref)
+        credentials::with_refresh_retry(creds, |token| {
+            api::finalize_module_artifact(api_client, apps_base, token, module_id, version_ref)
+        })
     }) {
         Ok(finalized) => finalized,
         Err(error) if ambiguous_api_error(&error) || artifact_race(&error) => {
@@ -502,6 +507,14 @@ mod tests {
         })
     }
 
+    fn test_credentials() -> Credentials {
+        Credentials {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3_600),
+        }
+    }
+
     fn elf_header(machine: u16) -> [u8; ELF_HEADER_PREFIX] {
         let mut header = [0u8; ELF_HEADER_PREFIX];
         header[..4].copy_from_slice(b"\x7fELF");
@@ -547,7 +560,7 @@ mod tests {
         let error = ship_artifact_with_cap(
             &client,
             "http://127.0.0.1:1",
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.0.0",
             &path,
@@ -570,7 +583,7 @@ mod tests {
         let error = ship_artifact(
             &client,
             "http://127.0.0.1:1",
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.0.0",
             &path,
@@ -583,6 +596,102 @@ mod tests {
                 .to_string()
                 .contains("changed after release-candidate"),
             "{error:#}"
+        );
+    }
+
+    /// T170: two `mirrorstack` deploys 8 s apart share one `credentials.json`.
+    /// The first rotates the pair, the platform revokes the one it rotated
+    /// away from, and the second's cached token 401s mid-ship. The leg must
+    /// take `credentials.lock`, re-read the file, adopt the rotated pair and
+    /// retry — not die "session expired" after the bytes are already up.
+    #[test]
+    fn finalize_adopts_a_pair_another_cli_rotated_mid_ship() {
+        let _env = credentials::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = TempDir::new().expect("config dir");
+        let _restore = credentials::redirect_config_dir(config.path());
+        let rotated = Credentials {
+            access_token: "AT_live".into(),
+            refresh_token: "RT_rotated".into(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3_600),
+        };
+        credentials::save(&rotated).expect("seed the other process's rotation");
+
+        let dir = TempDir::new().expect("temp dir");
+        let bootstrap = dir.path().join("bootstrap");
+        fs::write(&bootstrap, b"lambda bootstrap").expect("write bootstrap");
+        let zip_path = zip_bootstrap(&bootstrap).expect("zip bootstrap");
+        let artifact_bytes = fs::read(&zip_path).expect("artifact bytes");
+        let size = artifact_bytes.len() as u64;
+        let candidate = candidate(sha256_hex(&artifact_bytes), size);
+        let (upload_url, _captured) = spawn_upload_capture();
+
+        let mut server = Server::new();
+        let create = server
+            .mock("POST", "/v1/modules/module-id/versions/1.2.3/artifact")
+            .match_header("authorization", "Bearer AT")
+            .with_status(200)
+            .with_body(
+                json!({
+                    "version_id": "v-1",
+                    "module_id": "module-id",
+                    "url": upload_url,
+                    "headers": {"Content-Type": "application/zip"},
+                    "expires_at": "2026-08-02T00:00:00Z",
+                    "release_receipt": operation_receipt(&candidate)
+                })
+                .to_string(),
+            )
+            .create();
+        let path = "/v1/modules/module-id/versions/1.2.3/artifact/finalize";
+        let revoked = server
+            .mock("POST", path)
+            .match_header("authorization", "Bearer AT")
+            .with_status(401)
+            .create();
+        let finalize = server
+            .mock("POST", path)
+            .match_header("authorization", "Bearer AT_live")
+            .with_status(200)
+            .with_body(
+                json!({
+                    "version_id": "v-1",
+                    "module_id": "module-id",
+                    "status": "ready",
+                    "size_bytes": size,
+                    "sha256": candidate.artifact.sha256,
+                    "created_at": "2026-08-02T00:00:00Z",
+                    "updated_at": "2026-08-02T00:00:00Z",
+                    "finalized_at": "2026-08-02T00:00:00Z",
+                    "release_receipt": operation_receipt(&candidate)
+                })
+                .to_string(),
+            )
+            .create();
+
+        let mut creds = test_credentials();
+        let client = http::client(Duration::from_secs(15)).expect("client");
+        let outcome = ship_artifact(
+            &client,
+            &server.url(),
+            &mut creds,
+            "module-id",
+            "1.2.3",
+            &zip_path,
+            &candidate,
+            "v-1",
+        )
+        .expect("a rotation by another CLI is recovered, not 'session expired'");
+        assert_eq!(outcome, ShipOutcome::Shipped);
+        create.assert();
+        revoked.assert();
+        finalize.assert();
+        // Compare the pair, not `expires_at`: the disk format is f64 seconds.
+        assert_eq!(
+            (creds.access_token.as_str(), creds.refresh_token.as_str()),
+            ("AT_live", "RT_rotated"),
+            "the caller keeps the adopted pair for its later legs"
         );
     }
 
@@ -685,7 +794,7 @@ mod tests {
         ship_artifact(
             &client,
             &server.url(),
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.2.3",
             &zip_path,
@@ -745,7 +854,7 @@ mod tests {
         let error = ship_artifact(
             &client,
             &server.url(),
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.2.3",
             &zip_path,
@@ -807,7 +916,7 @@ mod tests {
         let result = ship_artifact(
             &client,
             &server.url(),
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.2.3",
             &zip_path,
@@ -927,7 +1036,7 @@ mod tests {
         let outcome = ship_artifact(
             &client,
             &server.url(),
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.2.3",
             &zip_path,
@@ -982,7 +1091,7 @@ mod tests {
         let error = ship_artifact(
             &client,
             &server.url(),
-            "AT",
+            &mut test_credentials(),
             "module-id",
             "1.2.3",
             &zip_path,

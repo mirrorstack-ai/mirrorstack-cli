@@ -20,6 +20,7 @@ use reqwest::blocking::Client;
 
 use crate::api::{self, ApiError};
 use crate::commands::dev::client::package_client;
+use crate::credentials::{self, Credentials};
 use crate::http;
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -78,7 +79,7 @@ pub(crate) fn preflight(dir: &Path) -> Result<()> {
 pub(crate) fn ship(
     api_client: &Client,
     apps_base: &str,
-    access_token: &str,
+    creds: &mut Credentials,
     module_id: &str,
     version_ref: &str,
     output_dir: &Path,
@@ -88,13 +89,15 @@ pub(crate) fn ship(
     let artifact = package_client(output_dir)
         .with_context(|| format!("package client at {}", output_dir.display()))?;
 
-    let upload = match api::create_module_version_client_upload(
-        api_client,
-        apps_base,
-        access_token,
-        module_id,
-        version_ref,
-    ) {
+    let upload = match credentials::with_refresh_retry(creds, |token| {
+        api::create_module_version_client_upload(
+            api_client,
+            apps_base,
+            token,
+            module_id,
+            version_ref,
+        )
+    }) {
         Ok(upload) => upload,
         Err(error) if storage_unconfigured(&error) => {
             return Ok(VersionClientOutcome::StorageUnconfigured);
@@ -121,13 +124,9 @@ pub(crate) fn ship(
         ));
     }
 
-    match api::finalize_module_version_client(
-        api_client,
-        apps_base,
-        access_token,
-        module_id,
-        version_ref,
-    ) {
+    match credentials::with_refresh_retry(creds, |token| {
+        api::finalize_module_version_client(api_client, apps_base, token, module_id, version_ref)
+    }) {
         Ok(client) => {
             // 🔴 THE SERVER'S DIGEST IS THE ONE THAT COUNTS, and comparing it to
             // ours is the only check that the bytes we packed are the bytes it
