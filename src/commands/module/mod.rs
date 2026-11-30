@@ -230,10 +230,12 @@ fn canonical_version(raw: &str) -> Result<String> {
 fn get_owned_module(
     client: &reqwest::blocking::Client,
     apps_base: &str,
-    access_token: &str,
+    creds: &mut credentials::Credentials,
     slug: &str,
 ) -> Result<api::Module> {
-    match api::get_module(client, apps_base, access_token, slug) {
+    match credentials::with_refresh_retry(creds, |token| {
+        api::get_module(client, apps_base, token, slug)
+    }) {
         Ok(Some(m)) => Ok(m),
         Ok(None) => Err(anyhow!(
             "module '{slug}' not found on the platform. The platform may still hold the OLD slug; use `mirrorstack app module rename --from <old-slug> --to {slug}`. `register` mints a new ID and orphans the existing install, so it is only correct if the module was never created."

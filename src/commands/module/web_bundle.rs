@@ -16,6 +16,7 @@ use anyhow::{Result, anyhow};
 use reqwest::blocking::Client;
 
 use crate::api::{self, ApiError};
+use crate::credentials::{self, Credentials};
 use crate::http;
 
 /// Matches `maxModuleBundleBytes` in api-platform's module_bundle.go. Checked
@@ -55,7 +56,7 @@ pub(crate) enum WebBundleOutcome {
 pub(crate) fn ship(
     api_client: &Client,
     apps_base: &str,
-    access_token: &str,
+    creds: &mut Credentials,
     module_id: &str,
     version_ref: &str,
     bytes: &[u8],
@@ -73,13 +74,9 @@ pub(crate) fn ship(
         ));
     }
 
-    let upload = match api::create_module_web_bundle_upload(
-        api_client,
-        apps_base,
-        access_token,
-        module_id,
-        version_ref,
-    ) {
+    let upload = match credentials::with_refresh_retry(creds, |token| {
+        api::create_module_web_bundle_upload(api_client, apps_base, token, module_id, version_ref)
+    }) {
         Ok(upload) => upload,
         Err(error) if storage_unconfigured(&error) => {
             return Ok(WebBundleOutcome::StorageUnconfigured);
@@ -95,13 +92,9 @@ pub(crate) fn ship(
     let upload_client = http::client(UPLOAD_TIMEOUT)?;
     put(&upload_client, &upload.url, bytes)?;
 
-    match api::finalize_module_web_bundle(
-        api_client,
-        apps_base,
-        access_token,
-        module_id,
-        version_ref,
-    ) {
+    match credentials::with_refresh_retry(creds, |token| {
+        api::finalize_module_web_bundle(api_client, apps_base, token, module_id, version_ref)
+    }) {
         Ok(bundle) => Ok(WebBundleOutcome::Shipped {
             url: bundle.url,
             sha256: bundle.sha256,
