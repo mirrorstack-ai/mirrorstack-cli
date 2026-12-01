@@ -1175,6 +1175,143 @@ mod tests {
     }
 
     #[test]
+    fn share_once_publishes_each_rebuild_once_and_a_resave_not_at_all() {
+        // #78 regression, end to end through the real scan: edit → rebuild →
+        // scan must publish the NEW bytes (a second presign/PUT/confirm with a
+        // different key), and a no-op re-save must not publish a third time.
+        // Same tunnel session throughout, as in a real `dev` run.
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("web/dist")).unwrap();
+        let dist = tmp.path().join("web/dist/index.js");
+        // Equal length: the presign headers pin Content-Length.
+        let revisions: [&[u8]; 2] = [b"export default { v: 1 }", b"export default { v: 2 }"];
+
+        let mut mocks = Vec::new();
+        for (i, bytes) in revisions.iter().enumerate() {
+            let n = i + 1;
+            let hash = sha256_hex(bytes);
+            let key = format!("modules/m-1/dev/u-1/{hash}/web/index.js");
+            mocks.push(
+                server
+                    .mock("POST", "/v1/modules/m-1/dev-bundle/presign")
+                    .match_body(mockito::Matcher::PartialJsonString(
+                        serde_json::json!({ "sha256": hash }).to_string(),
+                    ))
+                    .with_status(200)
+                    .with_body(
+                        serde_json::json!({
+                            "upload_url": format!("{}/s3-put-{n}", server.url()),
+                            "key": key,
+                            "headers": {
+                                "Content-Length": bytes.len().to_string(),
+                                "Content-Type": "application/javascript",
+                                "X-MirrorStack-Signed": "exact"
+                            },
+                            "expires_at": "2026-07-14T00:15:00Z"
+                        })
+                        .to_string(),
+                    )
+                    .expect(1)
+                    .create(),
+            );
+            mocks.push(
+                server
+                    .mock("PUT", format!("/s3-put-{n}").as_str())
+                    .with_status(200)
+                    .expect(1)
+                    .create(),
+            );
+            mocks.push(
+                server
+                    .mock("POST", "/v1/modules/m-1/dev-bundle/confirm")
+                    .match_body(mockito::Matcher::PartialJsonString(
+                        serde_json::json!({ "key": key, "session_id": "session-test" }).to_string(),
+                    ))
+                    .with_status(200)
+                    .with_body(
+                        serde_json::json!({
+                            "url": format!("https://cdn.mirrorstack.ai/{key}"),
+                            "session_id": "session-test",
+                            "sha256": hash,
+                            "size_bytes": bytes.len()
+                        })
+                        .to_string(),
+                    )
+                    .expect(1)
+                    .create(),
+            );
+        }
+
+        let api_client = http::client(Duration::from_secs(5)).unwrap();
+        let upload_client = http::client(Duration::from_secs(5)).unwrap();
+        let mut creds = Credentials {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3600),
+        };
+        let target = ShareTarget {
+            slug: "media".into(),
+            module_id: "m-1".into(),
+            dist: dist.clone(),
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let module_dir = workspace.path().join(&target.slug);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let sessions = SessionTracker::default();
+        sessions.seed(&target.slug, "session-test");
+        let releases = ReleaseSessionStore::new(workspace.path()).unwrap();
+        releases
+            .install(super::super::release_session::SessionOpen {
+                slug: &target.slug,
+                module_id: &target.module_id,
+                session_id: "session-test",
+                local_url: "http://127.0.0.1:1",
+                module_dir: &module_dir,
+                watch: false,
+                share: true,
+            })
+            .unwrap();
+        let apps_base = server.url();
+        let context = ShareContext {
+            http: ShareHttp {
+                api_client: &api_client,
+                upload_client: &upload_client,
+                apps_base: &apps_base,
+            },
+            sessions: &sessions,
+            releases: &releases,
+        };
+        let mut state = TargetState::default();
+
+        std::fs::write(&dist, revisions[0]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        assert_eq!(
+            state.last_uploaded.as_deref(),
+            Some(sha256_hex(revisions[0]).as_str()),
+            "first bundle must publish"
+        );
+
+        // The rebuild: new bytes land on the host path.
+        std::fs::write(&dist, revisions[1]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        assert_eq!(
+            state.last_uploaded.as_deref(),
+            Some(sha256_hex(revisions[1]).as_str()),
+            "a rebuilt bundle must be re-published, not swallowed by the hash gate"
+        );
+
+        // A save that changes nothing, and two idle ticks: no third publish.
+        std::fs::write(&dist, revisions[1]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        share_once(&context, &mut creds, &target, &mut state);
+
+        for mock in &mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
     fn share_once_skips_upload_when_hash_unchanged() {
         // Pre-seed `last_uploaded` with the current bundle's hash: the scan
         // must short-circuit before any network call (apps_base is
