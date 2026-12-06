@@ -36,6 +36,8 @@ trait CandidateEvidence {
     fn receipt(&self) -> &ReleaseCandidateReceipt;
     fn verify_live_source(&self) -> Result<()>;
     fn verify_artifact(&self) -> Result<()>;
+    /// Bytes of the web bundle built from the frozen snapshot, if any.
+    fn web_bundle(&self) -> Option<&[u8]>;
 }
 
 impl CandidateEvidence for ReleaseCandidate {
@@ -49,6 +51,10 @@ impl CandidateEvidence for ReleaseCandidate {
 
     fn verify_artifact(&self) -> Result<()> {
         ReleaseCandidate::verify_artifact(self)
+    }
+
+    fn web_bundle(&self) -> Option<&[u8]> {
+        ReleaseCandidate::web_bundle(self)
     }
 }
 
@@ -147,10 +153,16 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         return Ok(());
     }
 
-    let creds = credentials::load_or_login_hint()?;
+    // 🔴 Local preconditions BEFORE any remote state is touched: the first API
+    // write records an immutable version, so an unbuilt client discovered after
+    // it (the old order) burned the version. The web bundle is frozen into the
+    // candidate below, which is also built before the first write.
+    version_client::preflight(&dir)?;
+
+    let mut creds = credentials::load_or_login_hint()?;
     let apps_base = resolve_base(ENV_APPS_API_URL, DEFAULT_APPS_API_BASE);
     let client = http::client(Duration::from_secs(15))?;
-    let module = get_owned_module(&client, &apps_base, &creds.access_token, &slug)?;
+    let module = get_owned_module(&client, &apps_base, &mut creds, &slug)?;
 
     let candidate = with_spinner("Preparing attested release candidate…", || {
         release_candidate::build(CandidateRequest {
@@ -159,6 +171,8 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
             module_id: &module.id,
             version: &version,
             source_version_key: &raw,
+            api_only: false,
+            offline_modcache: None,
         })
     })?;
     let zip_path = candidate.artifact_path();
@@ -189,7 +203,7 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
     let mut remote = ApiReleaseOperations {
         client: &client,
         apps_base: &apps_base,
-        access_token: &creds.access_token,
+        creds,
         module: &module,
         slug: &slug,
         version: &version,
@@ -439,7 +453,13 @@ fn settle_ambiguous_deploy(
 struct ApiReleaseOperations<'a> {
     client: &'a reqwest::blocking::Client,
     apps_base: &'a str,
-    access_token: &'a str,
+    /// Owned, not a borrowed token string: every call below goes through
+    /// [`credentials::with_refresh_retry`], which swaps in the pair another
+    /// `mirrorstack` process rotated (or refreshes under `credentials.lock`).
+    /// A cached token died the moment a second deploy rotated the shared
+    /// `credentials.json`, because the platform revokes the pair it rotates
+    /// away from (T170: two deploys 8 s apart, the second "session expired").
+    creds: credentials::Credentials,
     module: &'a api::Module,
     slug: &'a str,
     version: &'a str,
@@ -491,7 +511,7 @@ impl ApiReleaseOperations<'_> {
         match version_client::ship(
             self.client,
             self.apps_base,
-            self.access_token,
+            &mut self.creds,
             &self.module.id,
             self.version,
             &output_dir,
@@ -526,17 +546,17 @@ impl ApiReleaseOperations<'_> {
     }
 
     fn upload_web_bundle(&mut self) -> Result<()> {
-        let Some(bundle_path) = web_bundle::locate(self.module_dir)? else {
+        let Some(bundle) = self.candidate.web_bundle() else {
             // No web surface at all — nothing to ship, and that is normal.
             return Ok(());
         };
         match web_bundle::ship(
             self.client,
             self.apps_base,
-            self.access_token,
+            &mut self.creds,
             &self.module.id,
             self.version,
-            &bundle_path,
+            bundle,
         )? {
             web_bundle::WebBundleOutcome::Shipped {
                 url,
@@ -684,13 +704,15 @@ fn present_timestamp(value: &Option<String>) -> bool {
 impl ReleaseOperations for ApiReleaseOperations<'_> {
     fn read_state(&mut self) -> Result<RemoteRelease> {
         let result = with_spinner("Reading owner release state…", || {
-            api::get_module_release_state(
-                self.client,
-                self.apps_base,
-                self.access_token,
-                &self.module.id,
-                self.version,
-            )
+            credentials::with_refresh_retry(&mut self.creds, |token| {
+                api::get_module_release_state(
+                    self.client,
+                    self.apps_base,
+                    token,
+                    &self.module.id,
+                    self.version,
+                )
+            })
         });
         let state = match result {
             Ok(state) => state,
@@ -783,13 +805,15 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
         };
         guard_version_create_size(&input)?;
         let result = with_spinner("Recording version…", || {
-            api::record_module_version(
-                self.client,
-                self.apps_base,
-                self.access_token,
-                &self.module.id,
-                &input,
-            )
+            credentials::with_refresh_retry(&mut self.creds, |token| {
+                api::record_module_version(
+                    self.client,
+                    self.apps_base,
+                    token,
+                    &self.module.id,
+                    &input,
+                )
+            })
         });
         match result {
             Ok(recorded) => {
@@ -838,13 +862,15 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
             anyhow!("planner requested web capture before a version id was proven")
         })?;
         let result = with_spinner("Verifying pinned web bundle…", || {
-            api::capture_module_version_bundle(
-                self.client,
-                self.apps_base,
-                self.access_token,
-                &self.module.id,
-                self.version,
-            )
+            credentials::with_refresh_retry(&mut self.creds, |token| {
+                api::capture_module_version_bundle(
+                    self.client,
+                    self.apps_base,
+                    token,
+                    &self.module.id,
+                    self.version,
+                )
+            })
         });
         match result {
             Ok(capture) => {
@@ -872,7 +898,7 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
         match artifact::ship_artifact(
             self.client,
             self.apps_base,
-            self.access_token,
+            &mut self.creds,
             &self.module.id,
             self.version,
             self.zip_path,
@@ -915,17 +941,19 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
             .as_deref()
             .ok_or_else(|| anyhow!("planner requested deploy before a version id was proven"))?;
         let result = with_spinner("Deploying…", || {
-            api::set_module_deploy(
-                self.client,
-                self.apps_base,
-                self.access_token,
-                &self.module.id,
-                self.version,
-                &SetModuleDeployInput {
-                    mode,
-                    status: Some(&self.desired_deploy_status),
-                },
-            )
+            credentials::with_refresh_retry(&mut self.creds, |token| {
+                api::set_module_deploy(
+                    self.client,
+                    self.apps_base,
+                    token,
+                    &self.module.id,
+                    self.version,
+                    &SetModuleDeployInput {
+                        mode,
+                        status: Some(&self.desired_deploy_status),
+                    },
+                )
+            })
         });
         match result {
             Ok(deploy) => {
@@ -1464,6 +1492,10 @@ mod release_preparation_tests {
         fn verify_artifact(&self) -> Result<()> {
             Ok(())
         }
+
+        fn web_bundle(&self) -> Option<&[u8]> {
+            None
+        }
     }
 
     fn test_metadata() -> ReleaseMetadata {
@@ -1497,7 +1529,11 @@ mod release_preparation_tests {
         ApiReleaseOperations {
             client,
             apps_base,
-            access_token: "access-token",
+            creds: credentials::Credentials {
+                access_token: "access-token".into(),
+                refresh_token: "refresh-token".into(),
+                expires_at: std::time::SystemTime::now() + Duration::from_secs(3_600),
+            },
             module,
             slug: SLUG,
             version: VERSION,
@@ -1888,6 +1924,7 @@ mod release_preparation_tests {
                 os: "linux".to_string(),
                 arch: "arm64".to_string(),
                 format: "lambda-bootstrap-zip".to_string(),
+                bootstrap_sha256: None,
             },
         }
     }

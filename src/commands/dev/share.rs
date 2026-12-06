@@ -82,6 +82,32 @@ const MISSING_BUNDLE: &str = "__missing-bundle__";
 /// abort it. Matches the deploy path's upload-sized client.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Opt-in probe for #78 ("--share does not re-publish after an in-container
+/// rebuild"). `share_once` is silent on every no-op path, so "the host never
+/// saw the rebuild", "the hash gate swallowed it" and "no session" all look
+/// identical from outside. With `MIRRORSTACK_SHARE_TRACE=1` every scan prints
+/// what the host read (size, age of the file, hash) and which branch it took.
+const TRACE_ENV: &str = "MIRRORSTACK_SHARE_TRACE";
+
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| trace_flag(std::env::var(TRACE_ENV).ok().as_deref()))
+}
+
+fn trace_flag(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn short(hash: &str) -> &str {
+    &hash[..hash.len().min(12)]
+}
+
+fn trace(slug: &str, message: impl FnOnce() -> String) {
+    if trace_enabled() {
+        eprintln!("[share-trace] [{slug}] {}", message());
+    }
+}
+
 /// One tunneled module the watcher shares. `dist` is the absolute path to
 /// the built bundle on the host (bind-mount view of the container's output);
 /// `module_id` is the catalog id the tunnel registered under (same value
@@ -483,6 +509,20 @@ fn share_once(
         }
     };
 
+    trace(&target.slug, || {
+        let age = std::fs::metadata(&target.dist)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| format!("{}s old", d.as_secs()))
+            .unwrap_or_else(|| "mtime unknown".to_string());
+        format!(
+            "read {} bytes ({age}) from {}",
+            bytes.len(),
+            target.dist.display()
+        )
+    });
+
     if bytes.len() as u64 > MAX_BUNDLE_BYTES {
         // Warn once per oversize state, not every tick.
         if state.last_warned.as_deref() != Some("__oversize__") {
@@ -502,10 +542,27 @@ fn share_once(
     // Unchanged since the last confirmed upload → no-op (the common
     // no-op-save case stays free).
     if state.last_uploaded.as_deref() == Some(hash.as_str()) {
+        trace(&target.slug, || {
+            format!("sha {} == last published — nothing to do", short(&hash))
+        });
         return;
     }
 
+    // Always on (one line per real content change, not per tick): the first
+    // question in #78 is "did the host see the rebuild at all?", and until now
+    // only a successful publish answered it.
+    eprintln!(
+        "{} [{}] web bundle changed on disk ({} bytes, sha {}) — publishing",
+        ok_mark(),
+        style(&target.slug).cyan(),
+        bytes.len(),
+        short(&hash)
+    );
+
     let Some(session) = context.sessions.current(&target.slug) else {
+        trace(&target.slug, || {
+            "no current tunnel session — skipping".to_string()
+        });
         if state.last_warned.as_deref() != Some("__missing-session__") {
             eprintln!(
                 "{} [{}] no current tunnel session — web bundle cannot be confirmed",
@@ -580,6 +637,9 @@ fn share_once(
             // for the same still-failing bytes; leaving `last_uploaded`
             // unchanged means the next tick retries (recovers from a
             // transient error without needing another edit).
+            trace(&target.slug, || {
+                format!("upload of sha {} failed: {e}", short(&hash))
+            });
             if state.last_warned.as_deref() != Some(hash.as_str()) {
                 eprintln!(
                     "{} [{}] share upload failed ({e}); bundle still serves over the relay, will retry",
@@ -1052,6 +1112,203 @@ mod tests {
                 .contains("did not echo the current exact descriptor"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn trace_flag_is_opt_in() {
+        assert!(!trace_flag(None));
+        assert!(!trace_flag(Some("")));
+        assert!(!trace_flag(Some("0")));
+        assert!(!trace_flag(Some("false")));
+        assert!(trace_flag(Some("1")));
+        assert!(trace_flag(Some("true")));
+    }
+
+    #[test]
+    fn share_once_reaches_upload_when_rebuild_changes_the_hash() {
+        // The #78 claim is that a rebuild never reaches the publisher. Pin the
+        // inverse at the unit level: with `last_uploaded` holding the OLD
+        // hash and different bytes on disk, the scan must get past the hash
+        // gate and attempt an upload (apps_base is unroutable, so the attempt
+        // fails and records the NEW hash in `last_warned`, leaving
+        // `last_uploaded` on the old one so the next tick retries).
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("web/dist")).unwrap();
+        let dist = tmp.path().join("web/dist/index.js");
+        let old_bytes = b"export default {}";
+        let new_bytes = b"export default { rebuilt: true }";
+        std::fs::write(&dist, new_bytes).unwrap();
+
+        let api_client = http::client(Duration::from_secs(5)).unwrap();
+        let upload_client = http::client(Duration::from_secs(5)).unwrap();
+        let mut creds = Credentials {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3600),
+        };
+        let target = ShareTarget {
+            slug: "media".into(),
+            module_id: "m-1".into(),
+            dist,
+        };
+        let mut state = TargetState {
+            last_uploaded: Some(sha256_hex(old_bytes)),
+            ..Default::default()
+        };
+        share_once_test(
+            &api_client,
+            &upload_client,
+            "http://127.0.0.1:1",
+            &mut creds,
+            &target,
+            &mut state,
+        );
+        assert_eq!(
+            state.last_warned.as_deref(),
+            Some(sha256_hex(new_bytes).as_str()),
+            "a changed hash must reach the upload step"
+        );
+        assert_eq!(
+            state.last_uploaded.as_deref(),
+            Some(sha256_hex(old_bytes).as_str())
+        );
+    }
+
+    #[test]
+    fn share_once_publishes_each_rebuild_once_and_a_resave_not_at_all() {
+        // #78 regression, end to end through the real scan: edit → rebuild →
+        // scan must publish the NEW bytes (a second presign/PUT/confirm with a
+        // different key), and a no-op re-save must not publish a third time.
+        // Same tunnel session throughout, as in a real `dev` run.
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("web/dist")).unwrap();
+        let dist = tmp.path().join("web/dist/index.js");
+        // Equal length: the presign headers pin Content-Length.
+        let revisions: [&[u8]; 2] = [b"export default { v: 1 }", b"export default { v: 2 }"];
+
+        let mut mocks = Vec::new();
+        for (i, bytes) in revisions.iter().enumerate() {
+            let n = i + 1;
+            let hash = sha256_hex(bytes);
+            let key = format!("modules/m-1/dev/u-1/{hash}/web/index.js");
+            mocks.push(
+                server
+                    .mock("POST", "/v1/modules/m-1/dev-bundle/presign")
+                    .match_body(mockito::Matcher::PartialJsonString(
+                        serde_json::json!({ "sha256": hash }).to_string(),
+                    ))
+                    .with_status(200)
+                    .with_body(
+                        serde_json::json!({
+                            "upload_url": format!("{}/s3-put-{n}", server.url()),
+                            "key": key,
+                            "headers": {
+                                "Content-Length": bytes.len().to_string(),
+                                "Content-Type": "application/javascript",
+                                "X-MirrorStack-Signed": "exact"
+                            },
+                            "expires_at": "2026-07-14T00:15:00Z"
+                        })
+                        .to_string(),
+                    )
+                    .expect(1)
+                    .create(),
+            );
+            mocks.push(
+                server
+                    .mock("PUT", format!("/s3-put-{n}").as_str())
+                    .with_status(200)
+                    .expect(1)
+                    .create(),
+            );
+            mocks.push(
+                server
+                    .mock("POST", "/v1/modules/m-1/dev-bundle/confirm")
+                    .match_body(mockito::Matcher::PartialJsonString(
+                        serde_json::json!({ "key": key, "session_id": "session-test" }).to_string(),
+                    ))
+                    .with_status(200)
+                    .with_body(
+                        serde_json::json!({
+                            "url": format!("https://cdn.mirrorstack.ai/{key}"),
+                            "session_id": "session-test",
+                            "sha256": hash,
+                            "size_bytes": bytes.len()
+                        })
+                        .to_string(),
+                    )
+                    .expect(1)
+                    .create(),
+            );
+        }
+
+        let api_client = http::client(Duration::from_secs(5)).unwrap();
+        let upload_client = http::client(Duration::from_secs(5)).unwrap();
+        let mut creds = Credentials {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: std::time::SystemTime::now() + Duration::from_secs(3600),
+        };
+        let target = ShareTarget {
+            slug: "media".into(),
+            module_id: "m-1".into(),
+            dist: dist.clone(),
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let module_dir = workspace.path().join(&target.slug);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let sessions = SessionTracker::default();
+        sessions.seed(&target.slug, "session-test");
+        let releases = ReleaseSessionStore::new(workspace.path()).unwrap();
+        releases
+            .install(super::super::release_session::SessionOpen {
+                slug: &target.slug,
+                module_id: &target.module_id,
+                session_id: "session-test",
+                local_url: "http://127.0.0.1:1",
+                module_dir: &module_dir,
+                watch: false,
+                share: true,
+            })
+            .unwrap();
+        let apps_base = server.url();
+        let context = ShareContext {
+            http: ShareHttp {
+                api_client: &api_client,
+                upload_client: &upload_client,
+                apps_base: &apps_base,
+            },
+            sessions: &sessions,
+            releases: &releases,
+        };
+        let mut state = TargetState::default();
+
+        std::fs::write(&dist, revisions[0]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        assert_eq!(
+            state.last_uploaded.as_deref(),
+            Some(sha256_hex(revisions[0]).as_str()),
+            "first bundle must publish"
+        );
+
+        // The rebuild: new bytes land on the host path.
+        std::fs::write(&dist, revisions[1]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        assert_eq!(
+            state.last_uploaded.as_deref(),
+            Some(sha256_hex(revisions[1]).as_str()),
+            "a rebuilt bundle must be re-published, not swallowed by the hash gate"
+        );
+
+        // A save that changes nothing, and two idle ticks: no third publish.
+        std::fs::write(&dist, revisions[1]).unwrap();
+        share_once(&context, &mut creds, &target, &mut state);
+        share_once(&context, &mut creds, &target, &mut state);
+
+        for mock in &mocks {
+            mock.assert();
+        }
     }
 
     #[test]

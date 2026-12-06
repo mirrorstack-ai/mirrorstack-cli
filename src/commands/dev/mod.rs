@@ -56,6 +56,7 @@ use crate::{api, credentials, http};
 
 pub(crate) mod client;
 mod cron;
+mod livereload;
 mod log_shipper;
 pub(crate) mod module_meta;
 pub(crate) mod preview;
@@ -100,19 +101,42 @@ const PASSTHROUGH_ENV: [&str; 16] = [
     "MS_PLATFORM_ASSERTION_PUBLIC_KEY",
 ];
 
+#[derive(clap::Subcommand)]
+pub enum DevCommand {
+    /// Stop the dev stack (`docker compose down`). Data volumes are kept
+    /// unless --volumes is given.
+    Down(DownArgs),
+}
+
+#[derive(Args)]
+pub struct DownArgs {
+    /// Also remove named volumes: wipes the dev Postgres data, so the next
+    /// `mirrorstack dev` boots a fresh database.
+    #[arg(long, short = 'v')]
+    volumes: bool,
+}
+
 #[derive(Args)]
 pub struct DevArgs {
+    #[command(subcommand)]
+    command: Option<DevCommand>,
     /// Working directory containing go.work.
-    #[arg(long)]
+    #[arg(long, global = true)]
     dir: Option<PathBuf>,
     /// Open WSS tunnels so deployed callers can reach local modules. Declared
-    /// module clients are built and published automatically; --share is not
+    /// module clients are built and published automatically; --shared is not
     /// required for them.
     #[arg(long)]
     tunnel: bool,
     /// Base URL for tunnel routing. Default: http://localhost.
     #[arg(long)]
     local_url: Option<String>,
+    /// Pick a free host port for the runner instead of failing when 9080 is
+    /// taken, and register the tunnel's local_url with that port. The chosen
+    /// port reaches compose as `MS_DEV_PORT` (publish it as
+    /// `"${MS_DEV_PORT:-9080}:8080"`). Cannot be combined with --local-url.
+    #[arg(long, conflicts_with = "local_url")]
+    auto_port: bool,
     /// Run all registered modules directly (used inside Docker runner).
     #[arg(long)]
     all: bool,
@@ -131,11 +155,17 @@ pub struct DevArgs {
     /// inferred here and is not guessed.
     #[arg(long, value_name = "APP_UUID")]
     cron_app: Option<String>,
-    /// Publish each module's built web bundle to the CDN so REMOTE viewers of
-    /// a prod dev-tunnel can load it. Only meaningful with --tunnel; in
-    /// local-only mode the bundle already serves from localhost and this has
-    /// no effect (a warning says so). Off by default — today's behavior.
+    /// Make the dev tunnel reachable by every member of the chosen app —
+    /// not just this sandbox or dev device. The chosen app is an app where
+    /// the module's route-local switch is on (Dev tab). A remote end user
+    /// also needs the module's web bundle, so --shared publishes each
+    /// module's built web bundle to the CDN too. Only meaningful with
+    /// --tunnel; in local-only mode this has no effect (a warning says so).
+    /// Off by default — today's behavior.
     #[arg(long)]
+    shared: bool,
+    /// Deprecated alias for --shared, kept for one release.
+    #[arg(long, hide = true)]
     share: bool,
     /// Watch module sources and rebuild/restart on change (used with
     /// --all). On by default so the compose runner hot-reloads; pass
@@ -158,10 +188,13 @@ pub(crate) const DEFAULT_MODULE_PORT: u16 = 9080;
 
 // Inner-runner port layout, matching the retired dev-runner.sh: modules
 // bind sequentially from 18080 in go.work order, esbuild livereload
-// servers from 8089 (per web-enabled module), and the dev-proxy
-// multiplexes them on 8080 (host-published as 9080/9089).
+// servers from 8090 (per web-enabled module), the livereload hub fans their
+// beats into the ONE stream the console listens on (:8089, host-published as
+// 9089), and the dev-proxy multiplexes the modules on 8080 (host 9080).
 pub(crate) const INTERNAL_PORT_BASE: u16 = 18080;
-const LR_PORT_BASE: u16 = 8089;
+/// The console's single `EventSource` target (host 9089). Owned by the hub.
+const LR_HUB_PORT: u16 = 8089;
+const LR_PORT_BASE: u16 = LR_HUB_PORT + 1;
 pub(crate) const PROXY_PORT_DEFAULT: u16 = 8080;
 
 /// Route prefix multiplexing modules on one port. The proxy parses it off
@@ -324,6 +357,10 @@ pub fn run(args: DevArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
 
+    if let Some(DevCommand::Down(down)) = &args.command {
+        return run_down(&cwd, down.volumes);
+    }
+
     if !cwd.join("go.work").exists() {
         return Err(anyhow!(
             "{} has no go.work. Run from a module workspace or pass --dir.",
@@ -374,7 +411,32 @@ fn read_workspace_metadata(
     })
 }
 
+/// `--shared` effective flag: true if either `--shared` or its deprecated
+/// `--share` alias was given.
+fn effective_shared(args: &DevArgs) -> bool {
+    args.shared || args.share
+}
+
+/// `--shared` (and its `--share` alias) only mean something for a prod
+/// dev-tunnel: a remote viewer can't reach the dev's localhost, so the
+/// tunnel must be scoped to the app and the bundle must go to the CDN. In
+/// local-only mode the browser IS on the dev's machine and the localhost
+/// bundle serves fine, so this warns rather than errors.
+fn shared_needs_tunnel_warning(shared: bool, tunnel: bool) -> bool {
+    shared && !tunnel
+}
+
 fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
+    // --share is --shared's hidden alias for one release (see DevArgs); print
+    // the migration notice once, up front, regardless of --tunnel.
+    if args.share {
+        eprintln!(
+            "{} --share is now --shared; --share will be removed in a later release.",
+            warn_prefix()
+        );
+    }
+    let shared = effective_shared(args);
+
     // A workspace has one compose project and one bind-mounted control plane.
     // Hold this through compose teardown so concurrent outer invocations can
     // never consume each other's tunnel/client markers or credentials.
@@ -420,19 +482,33 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
         );
     }
 
+    for dir in modules_missing_from_go_work(root, &all_modules) {
+        eprintln!(
+            "{} {dir} has a go.mod but is not in go.work — add ./{dir} to run it",
+            warn_prefix()
+        );
+    }
+
     if ready.is_empty() {
         return Err(anyhow!(
             "no registered modules to run. Run `mirrorstack app module register` first."
         ));
     }
 
-    // --share only means something for a prod dev-tunnel: a remote viewer
-    // can't reach the dev's localhost, so the bundle must go to the CDN. In
-    // local-only mode the browser IS on the dev's machine and the localhost
-    // bundle serves fine — sharing would be dead work. Warn, don't error.
-    if args.share && !args.tunnel {
+    // --auto-port: resolve the host port once, before anything registers a
+    // local_url, so the tunnel and compose agree on it.
+    let auto_port = if args.auto_port {
+        let port = pick_free_port(DEFAULT_MODULE_PORT)?;
+        eprintln!("{} --auto-port: runner on host port {port}", ok_mark());
+        Some(port)
+    } else {
+        None
+    };
+    let auto_local_url = auto_port.map(|p| format!("{DEFAULT_LOCAL_URL}:{p}"));
+
+    if shared_needs_tunnel_warning(shared, args.tunnel) {
         eprintln!(
-            "{} --share has no effect without --tunnel: local-only dev serves the bundle from localhost.",
+            "{} --shared has no effect without --tunnel: local-only dev serves the bundle from localhost.",
             warn_prefix()
         );
     }
@@ -503,7 +579,13 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
 
     // Register tunnels before compose so auth failures surface early.
     if args.tunnel {
-        let opened = open_tunnels(root, &ready, args.local_url.as_deref(), &internal_secrets)?;
+        let opened = open_tunnels(
+            root,
+            &ready,
+            args.local_url.as_deref().or(auto_local_url.as_deref()),
+            &internal_secrets,
+            shared,
+        )?;
         teardown.opened_tunnels = Some(opened);
 
         // `open_tunnels` builds sessions and targets together, so zip is aligned.
@@ -527,7 +609,7 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
                         local_url: &target.local_url,
                         module_dir: &target.module_dir,
                         watch: args.watch,
-                        share: args.share,
+                        share: shared,
                     },
                     release_session::SessionCredentials {
                         token_file: &target.token_file,
@@ -599,18 +681,18 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
         .context("dev: write capability-check marker for inner runner")?;
     }
 
-    // With --share on a live tunnel, spin up the host-side bundle watcher.
+    // With --shared on a live tunnel, spin up the host-side bundle watcher.
     // It's the only process holding the user access token (credentials.json,
     // never mounted into the runner) AND able to read each module's built
     // web/dist/index.js (via the compose bind mount) AND aware of the tunnel
     // session registration whose bundleUrl the confirm step updates — so the
     // upload belongs here, not in the container (see share.rs). Best-effort:
     // a share failure never blocks the tunnel.
-    teardown.share = if args.tunnel && args.share {
+    teardown.share = if args.tunnel && shared {
         let targets = build_share_targets(root, &ready, args.watch);
         if targets.is_empty() {
             eprintln!(
-                "{} --share: no module ships a web bundle — nothing to share",
+                "{} --shared: no module ships a web bundle — nothing to share",
                 warn_prefix()
             );
             None
@@ -649,6 +731,9 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
     // reads each module's `.secret/ms-internal-secret-<slug>` file.
     if args.skip_capability_check {
         compose.env("MS_SKIP_CAPABILITY_CHECK", "1");
+    }
+    if let Some(port) = auto_port {
+        compose.env("MS_DEV_PORT", port.to_string());
     }
 
     let mut compose_child = compose.spawn().map_err(|e| match e.kind() {
@@ -878,6 +963,7 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
     let mut supervisors = Vec::new();
     let mut routes: HashMap<String, u16> = HashMap::new();
     let mut lr_port = LR_PORT_BASE;
+    let mut lr_upstreams: Vec<(String, u16)> = Vec::new();
 
     for (i, (m, module_id)) in ready.iter().enumerate() {
         let slug = m.dir.file_name().unwrap().to_string_lossy().to_string();
@@ -950,6 +1036,9 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
             } else {
                 eprintln!("  {} {} web build (one-shot)", style("✓").green(), slug);
             }
+            if watch {
+                lr_upstreams.push((slug.clone(), lr_port));
+            }
             spawn_web_builder(
                 slug,
                 web_dir,
@@ -968,6 +1057,13 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(PROXY_PORT_DEFAULT);
+    if !lr_upstreams.is_empty() {
+        // Best-effort: a taken :8089 only costs the browser auto-reload.
+        match livereload::spawn(LR_HUB_PORT, lr_upstreams, stop.clone()) {
+            Ok(p) => eprintln!("{} livereload hub on :{p} (all web modules)", ok_mark()),
+            Err(e) => eprintln!("{} livereload hub unavailable: {e:#}", style("!").yellow()),
+        }
+    }
     let route_count = routes.len();
     let check_routes = routes.clone();
     let proxy_port = proxy::spawn(proxy_port, routes)?;
@@ -1341,10 +1437,129 @@ fn supervise_module(spec: ModuleSpec) {
     }
 }
 
-/// Kill a child process and reap it (kill alone would leave a zombie).
+/// How long a child gets after SIGTERM before it is SIGKILLed.
+const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+
+/// Stop a child process and reap it: SIGTERM first so a module's
+/// `signal.Notify` shutdown hooks run and in-flight DB writes finish, then
+/// SIGKILL if it is still alive after [`TERMINATE_GRACE`]. Windows has no
+/// SIGTERM, so it kills straight away.
 fn kill_wait(c: &mut Child) {
+    terminate_wait(c, TERMINATE_GRACE);
+}
+
+fn terminate_wait(c: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain kill(2) on a pid this process spawned and has not yet
+        // reaped, so it cannot have been recycled.
+        let sent = unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) } == 0;
+        if sent {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                match c.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
     let _ = c.kill();
     let _ = c.wait();
+}
+
+/// `mirrorstack dev down [--volumes]`: the explicit teardown. Ctrl-C already
+/// runs the data-preserving form; --volumes is the clean-slate form.
+fn run_down(root: &Path, volumes: bool) -> Result<()> {
+    if find_compose_file(root).is_none() {
+        eprintln!(
+            "{} no docker-compose.yml in {} — nothing to stop (run from the module workspace or pass --dir)",
+            warn_prefix(),
+            root.display()
+        );
+        return Ok(());
+    }
+    let status = Command::new("docker")
+        .args(compose_down_args(volumes))
+        .current_dir(root)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow!(
+                    "`docker` not found on PATH. Install Docker Desktop before running dev down."
+                )
+            }
+            _ => anyhow!("dev down: run docker compose down: {e}"),
+        })?;
+    if !status.success() {
+        return Err(anyhow!("docker compose down exited with {status}"));
+    }
+    eprintln!(
+        "{} dev stack stopped{}",
+        ok_mark(),
+        if volumes { " and volumes removed" } else { "" }
+    );
+    Ok(())
+}
+
+fn compose_down_args(volumes: bool) -> Vec<&'static str> {
+    let mut args = vec!["compose", "down", "--remove-orphans"];
+    if volumes {
+        args.push("--volumes");
+    }
+    args
+}
+
+fn find_compose_file(root: &Path) -> Option<PathBuf> {
+    [
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .find(|p| p.is_file())
+}
+
+/// First free TCP port at or above `preferred`'s own slot: `preferred` itself
+/// when it is free (so the common case stays 9080), otherwise an OS-assigned
+/// ephemeral one. Binds the wildcard address because that is what Docker
+/// publishes on.
+fn pick_free_port(preferred: u16) -> Result<u16> {
+    use std::net::TcpListener;
+    if TcpListener::bind(("0.0.0.0", preferred)).is_ok() {
+        return Ok(preferred);
+    }
+    let listener = TcpListener::bind(("0.0.0.0", 0)).context("dev: find a free port")?;
+    Ok(listener.local_addr().context("dev: read free port")?.port())
+}
+
+/// Directories next to `go.work` that hold a `go.mod` but are not `use`d by
+/// it. Drift here is silent otherwise: a module merged without its go.work
+/// entry just never appears in the list (video-core, users-roles).
+fn modules_missing_from_go_work(root: &Path, used: &[workspace::WorkspaceModule]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut missing: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("go.mod").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && name != "node_modules")
+        .filter(|name| {
+            !used
+                .iter()
+                .any(|m| m.dir == Path::new(name) || m.abs_dir == root.join(name))
+        })
+        .collect();
+    missing.sort();
+    missing
 }
 
 /// Stop the compose project through Docker so the `compose up` frontend can
@@ -1745,6 +1960,7 @@ fn open_tunnels(
     modules: &[workspace::WorkspaceModule],
     local_url_base: Option<&str>,
     internal_secrets: &HashMap<String, String>,
+    shared: bool,
 ) -> Result<OpenedTunnels> {
     let mut creds = credentials::load_or_login_hint()?;
     let dispatch_base = resolve_base(ENV_DISPATCH_URL, DEFAULT_DISPATCH_BASE);
@@ -1811,6 +2027,7 @@ fn open_tunnels(
                     // own fetch and the first heartbeat carries it. A RECONNECT
                     // does carry the real hash — see `supervisor`.
                     manifest_hash: None,
+                    shared,
                 },
             )
             .await
@@ -1841,6 +2058,7 @@ fn open_tunnels(
             style(&module_local_url).dim(),
             style(&session.handle.session_id).dim()
         );
+        print_reach_line(&session.handle.shared);
 
         targets.push(supervisor::TunnelTarget {
             slug: slug.to_string(),
@@ -1849,6 +2067,7 @@ fn open_tunnels(
             module_dir: m.abs_dir.clone(),
             token_file: platform_token_file(root, &slug),
             internal_secret: internal_secret.clone(),
+            shared,
         });
         sessions.push(session);
     }
@@ -1860,6 +2079,23 @@ fn open_tunnels(
         dispatch_base,
         creds,
     })
+}
+
+/// Print who can reach this module's tunnel, from the register ack's
+/// `shared` field (see [`tunnel::RegisterAck`]). `None` means the platform
+/// predates scoping entirely, so the CLI can't vouch for the reach and says
+/// so instead of guessing.
+fn print_reach_line(ack_shared: &Option<bool>) {
+    match ack_shared {
+        Some(false) => eprintln!("  reachable by: you only (not shared)"),
+        Some(true) => {
+            eprintln!("  reachable by: every member of the apps with route-local on (shared)")
+        }
+        None => eprintln!(
+            "{} this platform does not scope tunnels; assume every member of the app can reach it.",
+            warn_prefix()
+        ),
+    }
 }
 
 /// Access tokens are short (15 min per the platform's TokenConfig).
@@ -2360,6 +2596,142 @@ var _ = mirrorstack.Config{
         assert!(!capability_check_skipped(false, Some("0")));
         assert!(!capability_check_skipped(false, Some("false")));
         assert!(!capability_check_skipped(false, Some("FALSE")));
+    }
+
+    #[test]
+    fn compose_down_args_keep_volumes_unless_asked() {
+        assert_eq!(
+            compose_down_args(false),
+            ["compose", "down", "--remove-orphans"]
+        );
+        assert_eq!(
+            compose_down_args(true),
+            ["compose", "down", "--remove-orphans", "--volumes"]
+        );
+    }
+
+    #[test]
+    fn down_without_a_compose_file_is_a_hint_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(find_compose_file(tmp.path()).is_none());
+        assert!(run_down(tmp.path(), true).is_ok());
+        std::fs::write(tmp.path().join("compose.yaml"), "services: {}\n").unwrap();
+        assert!(find_compose_file(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn dev_down_parses_volumes_flag() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            dev: DevArgs,
+        }
+        let cli = Cli::try_parse_from(["x", "down", "--volumes"]).unwrap();
+        assert!(matches!(
+            cli.dev.command,
+            Some(DevCommand::Down(DownArgs { volumes: true }))
+        ));
+        let cli = Cli::try_parse_from(["x", "--dir", "/tmp", "down"]).unwrap();
+        assert!(matches!(
+            cli.dev.command,
+            Some(DevCommand::Down(DownArgs { volumes: false }))
+        ));
+        assert!(Cli::try_parse_from(["x", "--auto-port", "--local-url", "http://a"]).is_err());
+    }
+
+    #[test]
+    fn pick_free_port_skips_a_taken_port() {
+        let held = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let picked = pick_free_port(taken).unwrap();
+        assert_ne!(picked, taken);
+        assert_ne!(picked, 0);
+    }
+
+    #[test]
+    fn modules_missing_from_go_work_names_unused_go_mod_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["a", "video-core", "node_modules", ".hidden", "docs"] {
+            std::fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        for d in ["a", "video-core", "node_modules", ".hidden"] {
+            std::fs::write(tmp.path().join(d).join("go.mod"), "module x\n").unwrap();
+        }
+        let used = vec![workspace::WorkspaceModule {
+            dir: PathBuf::from("a"),
+            abs_dir: tmp.path().join("a"),
+        }];
+        assert_eq!(
+            modules_missing_from_go_work(tmp.path(), &used),
+            ["video-core"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_wait_lets_sigterm_handlers_run_then_escalates() {
+        // Handles TERM and exits 0 → must not be SIGKILLed.
+        let mut graceful = Command::new("sh")
+            .args(["-c", "trap 'exit 0' TERM; while :; do sleep 0.05; done"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        terminate_wait(&mut graceful, Duration::from_secs(5));
+        assert_eq!(graceful.try_wait().unwrap().unwrap().code(), Some(0));
+
+        // Ignores TERM → escalates to SIGKILL after the grace.
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.05; done"])
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        terminate_wait(&mut stubborn, Duration::from_millis(400));
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        assert!(stubborn.try_wait().unwrap().is_some());
+    }
+
+    fn test_dev_args() -> DevArgs {
+        DevArgs {
+            command: None,
+            auto_port: false,
+            dir: None,
+            tunnel: false,
+            local_url: None,
+            all: false,
+            cron_app: None,
+            shared: false,
+            share: false,
+            watch: true,
+            skip_capability_check: false,
+        }
+    }
+
+    #[test]
+    fn shared_flag_alone_is_effective() {
+        let mut args = test_dev_args();
+        args.shared = true;
+        assert!(effective_shared(&args));
+    }
+
+    #[test]
+    fn deprecated_share_alias_also_sets_effective_shared() {
+        let mut args = test_dev_args();
+        args.share = true;
+        assert!(effective_shared(&args));
+    }
+
+    #[test]
+    fn neither_flag_is_not_shared() {
+        assert!(!effective_shared(&test_dev_args()));
+    }
+
+    #[test]
+    fn shared_without_tunnel_warns() {
+        assert!(shared_needs_tunnel_warning(true, false));
+        assert!(!shared_needs_tunnel_warning(true, true));
+        assert!(!shared_needs_tunnel_warning(false, false));
     }
 
     #[test]
