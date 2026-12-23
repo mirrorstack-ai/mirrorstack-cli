@@ -194,19 +194,7 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
     // based on the exact attested bytes, then let the pure planner select one
     // mutation at a time from authoritative state.
     candidate.verify_artifact()?;
-    let local = LocalRelease {
-        source_sha256: candidate.receipt().source_sha256.clone(),
-        manifest_sha256: candidate.receipt().manifest.sha256.clone(),
-        artifact_sha256: candidate.receipt().artifact.sha256.clone(),
-        artifact_size_bytes: candidate.receipt().artifact.size_bytes,
-        web_required: candidate.receipt().web.is_some(),
-        pages_required: candidate.receipt().web.is_none() && candidate.web_bundle().is_some(),
-        client_required: candidate.client().is_some(),
-        client_verified: false,
-        web_verified: false,
-        local_simulation_authorized: false,
-        desired_deploy_status: args.status.as_deref().unwrap_or("active").to_string(),
-    };
+    let local = local_release(&candidate, args.status.as_deref().unwrap_or("active"));
     let mut remote = ApiReleaseOperations {
         client: &client,
         apps_base: &apps_base,
@@ -230,33 +218,12 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         .as_ref()
         .expect("planner Done always includes a proven deploy");
 
-    if completed.attempts.is_empty() {
-        eprintln!(
-            "{} {} already has the exact source, manifest, web, artifact, and deploy receipt — no POST was sent",
-            ok_mark(),
-            style(format!("{slug}@{version}")).cyan().bold()
-        );
-    } else {
-        let steps = completed
-            .attempts
-            .iter()
-            .map(|action| match action {
-                Action::RecordVersion => "record",
-                Action::CaptureWebBundle => "capture-web",
-                Action::UploadArtifact => "upload",
-                Action::UploadPages => "pages",
-                Action::UploadClient => "client",
-                Action::Deploy => "deploy",
-                Action::Done => unreachable!("Done is never a mutation attempt"),
-            })
-            .collect::<Vec<_>>()
-            .join(" → ");
-        eprintln!(
-            "{} deployed {} ({steps})",
-            ok_mark(),
-            style(format!("{slug}@{version}")).cyan().bold()
-        );
-    }
+    let name = style(format!("{slug}@{version}")).cyan().bold();
+    eprintln!(
+        "{} {}",
+        ok_mark(),
+        outcome_line(&name.to_string(), &completed.attempts)
+    );
     eprintln!("  {} verified", style("artifact:").dim());
     if let Some(target) = remote
         .last_deploy
@@ -268,6 +235,50 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
     eprintln!("  {} {}", style("mode:").dim(), deploy.mode);
     eprintln!("  {} {}", style("status:").dim(), deploy.status);
     Ok(())
+}
+
+/// What this command knows about the release before it reads the platform.
+fn local_release(candidate: &dyn CandidateEvidence, desired_deploy_status: &str) -> LocalRelease {
+    let receipt = candidate.receipt();
+    LocalRelease {
+        source_sha256: receipt.source_sha256.clone(),
+        manifest_sha256: receipt.manifest.sha256.clone(),
+        artifact_sha256: receipt.artifact.sha256.clone(),
+        artifact_size_bytes: receipt.artifact.size_bytes,
+        web_required: receipt.web.is_some(),
+        pages_required: receipt.web.is_none() && candidate.web_bundle().is_some(),
+        client_required: candidate.client().is_some(),
+        client_verified: false,
+        web_verified: false,
+        local_simulation_authorized: false,
+        desired_deploy_status: desired_deploy_status.to_string(),
+    }
+}
+
+/// The closing line. Only a run that sent the deploy says `deployed`.
+fn outcome_line(name: &str, attempts: &[Action]) -> String {
+    if attempts.is_empty() {
+        return format!(
+            "{name} already has the exact source, manifest, web, artifact, and deploy receipt — no POST was sent"
+        );
+    }
+    if !attempts.contains(&Action::Deploy) {
+        return format!("{name} already deployed; pages and client checked");
+    }
+    let steps = attempts
+        .iter()
+        .map(|action| match action {
+            Action::RecordVersion => "record",
+            Action::CaptureWebBundle => "capture-web",
+            Action::UploadArtifact => "upload",
+            Action::UploadPages => "pages",
+            Action::UploadClient => "client",
+            Action::Deploy => "deploy",
+            Action::Done => unreachable!("Done is never a mutation attempt"),
+        })
+        .collect::<Vec<_>>()
+        .join(" → ");
+    format!("deployed {name} ({steps})")
 }
 
 fn promotion_target(raw: &str, non_interactive: bool) -> Result<Option<&str>> {
@@ -1496,6 +1507,7 @@ mod release_preparation_tests {
     struct TestCandidate {
         receipt: ReleaseCandidateReceipt,
         pages: Option<&'static [u8]>,
+        client: Option<ClientArtifact>,
     }
 
     impl CandidateEvidence for TestCandidate {
@@ -1516,7 +1528,7 @@ mod release_preparation_tests {
         }
 
         fn client(&self) -> Option<&ClientArtifact> {
-            None
+            self.client.as_ref()
         }
     }
 
@@ -1702,24 +1714,28 @@ mod release_preparation_tests {
 
     /// One `module deploy` of a module with pages, over HTTP.
     fn run_over_http(exchanges: Vec<Exchange>) -> Result<Vec<Action>> {
+        run_with_client_over_http(None, exchanges)
+    }
+
+    fn run_with_client_over_http(
+        code: Option<&[u8]>,
+        exchanges: Vec<Exchange>,
+    ) -> Result<Vec<Action>> {
         let mut receipt = candidate();
         receipt.web = None;
-        let local = LocalRelease {
-            source_sha256: receipt.source_sha256.clone(),
-            manifest_sha256: receipt.manifest.sha256.clone(),
-            artifact_sha256: receipt.artifact.sha256.clone(),
-            artifact_size_bytes: receipt.artifact.size_bytes,
-            pages_required: true,
-            ..planner_local(false)
+        let candidate = TestCandidate {
+            receipt,
+            pages: Some(PAGES),
+            client: code.map(|bytes| ClientArtifact {
+                bytes: bytes.to_vec(),
+                sha256: release_candidate::sha256_hex(bytes),
+            }),
         };
+        let local = local_release(&candidate, "active");
         let (base, server) = spawn_http_sequence(exchanges);
         let client = http::client(Duration::from_secs(15)).unwrap();
         let module = test_module();
         let metadata = test_metadata();
-        let candidate = TestCandidate {
-            receipt,
-            pages: Some(PAGES),
-        };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
         let run = drive_release(&mut operations, local)?;
         server.join().unwrap();
@@ -1736,6 +1752,107 @@ mod release_preparation_tests {
             [Action::UploadPages, Action::Deploy]
         );
         put.assert();
+    }
+
+    const CLIENT_CODE: &[u8] = b"client";
+    const CLIENT_PATH: &str =
+        "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/client";
+    const CLIENT_FINALIZE_PATH: &str =
+        "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/client/finalize";
+
+    fn error_answer(method: &'static str, path: &'static str, status: u16, code: &str) -> Exchange {
+        let body = serde_json::json!({ "error": { "code": code, "message": code } });
+        (method, path, status, body.to_string())
+    }
+
+    fn client_held() -> Exchange {
+        let body = serde_json::json!({
+            "revision": "r1",
+            "sha256": release_candidate::sha256_hex(CLIENT_CODE),
+            "size_bytes": CLIENT_CODE.len()
+        });
+        ("POST", CLIENT_FINALIZE_PATH, 200, body.to_string())
+    }
+
+    #[test]
+    fn pages_and_client_are_uploaded_before_the_deploy_and_checked_by_the_next_run() {
+        let mut storage = mockito::Server::new();
+        let pages = storage.mock("PUT", "/pages").create();
+        let code = storage.mock("PUT", "/client").create();
+
+        let mut first = upload_pages_and_deploy(format!("{}/pages", storage.url()));
+        let deploy_and_after = first.split_off(4);
+        first.extend([
+            error_answer("POST", CLIENT_FINALIZE_PATH, 409, "version_client_missing"),
+            (
+                "POST",
+                CLIENT_PATH,
+                200,
+                serde_json::json!({ "url": format!("{}/client", storage.url()) }).to_string(),
+            ),
+            client_held(),
+            state_of_deploy_pages(PAGES_URL, false),
+        ]);
+        first.extend(deploy_and_after);
+        let attempts = run_with_client_over_http(Some(CLIENT_CODE), first).unwrap();
+        assert_eq!(
+            attempts,
+            [Action::UploadPages, Action::UploadClient, Action::Deploy]
+        );
+        assert_eq!(
+            outcome_line("media@1.2.3", &attempts),
+            "deployed media@1.2.3 (pages → client → deploy)"
+        );
+        pages.assert();
+        code.assert();
+
+        let second = vec![
+            state_of_deploy_pages(PAGES_URL, true),
+            client_held(),
+            state_of_deploy_pages(PAGES_URL, true),
+        ];
+        let attempts = run_with_client_over_http(Some(CLIENT_CODE), second).unwrap();
+        assert_eq!(attempts, [Action::UploadClient]);
+        assert_eq!(
+            outcome_line("media@1.2.3", &attempts),
+            "media@1.2.3 already deployed; pages and client checked"
+        );
+    }
+
+    #[test]
+    fn a_platform_without_client_storage_fails_the_deploy() {
+        let exchanges = vec![
+            state_of_deploy_pages(PAGES_URL, false),
+            error_answer(
+                "POST",
+                CLIENT_FINALIZE_PATH,
+                501,
+                "version_client_unsupported",
+            ),
+        ];
+        let error = run_with_client_over_http(Some(CLIENT_CODE), exchanges).unwrap_err();
+        assert!(
+            error.to_string().contains("no module artifact storage"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_platform_without_page_storage_fails_the_deploy() {
+        let exchanges = vec![
+            state_of_deploy_pages("", false),
+            error_answer(
+                "POST",
+                "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/web-bundle",
+                503,
+                "web_bundle_storage_unconfigured",
+            ),
+        ];
+        let error = run_over_http(exchanges).unwrap_err();
+        assert!(
+            error.to_string().contains("no module bundle storage"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -2637,6 +2754,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            client: None,
             pages: None,
             receipt: local_candidate,
         };
@@ -2674,6 +2792,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            client: None,
             receipt,
             pages: None,
         };
@@ -2723,6 +2842,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            client: None,
             receipt,
             pages: None,
         };
@@ -2759,6 +2879,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            client: None,
             receipt,
             pages: None,
         };
@@ -2792,6 +2913,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            client: None,
             receipt,
             pages: None,
         };

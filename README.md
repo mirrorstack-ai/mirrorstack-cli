@@ -42,6 +42,12 @@ mirrorstack --help             # Show help
 mirrorstack --version          # Show CLI version
 ```
 
+What `module deploy` publishes: the program, the pages and the module client,
+all built from the same frozen copy of your source. The client is built with
+`client/package.json`'s `scripts.build`, which must write `client/dist`. If an
+upload fails, run the same command again: it uploads what is still missing, and
+the deploy fails as long as anything is.
+
 ## Module clients in an app
 
 `mirrorstack apps client install --app <slug>` asks the platform which of the
@@ -126,12 +132,6 @@ MIRRORSTACK_API_URL=http://localhost:8081 \
 MIRRORSTACK_WEB_URL=http://localhost:3000 \
 cargo run -- login
 ```
-
-What `module deploy` publishes: the program, the pages and the module client,
-all built from the same frozen copy of your source. The client is built with
-`client/package.json`'s `scripts.build`, which must write `client/dist`. If an
-upload fails, run the same command again: it uploads what is still missing, and
-the deploy fails as long as anything is.
 
 ## Contributing
 
