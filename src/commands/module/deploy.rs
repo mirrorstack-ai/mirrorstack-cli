@@ -2480,13 +2480,13 @@ mod release_preparation_tests {
         let mut metadata = test_metadata();
         metadata.readme = text.clone();
         metadata.changelog = text;
-        let candidate = TestCandidate { receipt };
-        let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
-        let RemoteRelease::Present(state) = operations.read_state().unwrap() else {
-            panic!("the recorded version disappeared")
-        };
+        let state =
+            api::get_module_release_state(&client, &base, "token", &module.id, VERSION).unwrap();
         server.join().unwrap();
-        assert_eq!(state.immutable_mismatches, Vec::<String>::new());
+        assert_eq!(
+            immutable_metadata_mismatches(&state.version, &metadata),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
