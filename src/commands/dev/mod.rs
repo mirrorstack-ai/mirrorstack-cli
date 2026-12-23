@@ -52,6 +52,7 @@ use super::{
     DEFAULT_APPS_API_BASE, DEFAULT_DISPATCH_BASE, ENV_APPS_API_URL, ENV_DISPATCH_URL, ok_mark,
     resolve_base, session_expired, warn_prefix,
 };
+use crate::http::printable;
 use crate::{api, credentials, http};
 
 pub(crate) mod client;
@@ -2056,7 +2057,7 @@ fn open_tunnels(
             ok_mark(),
             style(m.dir.display()).cyan(),
             style(&module_local_url).dim(),
-            style(&session.handle.session_id).dim()
+            style(printable(&session.handle.session_id)).dim()
         );
         print_reach_line(&session.handle.shared);
 

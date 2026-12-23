@@ -5,6 +5,7 @@
 //! every verb's implementation.
 
 use super::*;
+use crate::http::printable;
 // Shared with the register verb: init falls back to a refetch when a slug it
 // just created was taken in the race window.
 use super::register::refetch_module_id;
@@ -37,6 +38,7 @@ pub(super) fn run(args: InitArgs) -> Result<()> {
             "no username set on this account. Visit {web_base}/me to claim one before creating modules."
         ));
     };
+    let username = &printable(username);
 
     let (name, slug) = collect_name_and_slug(&theme, &args)?;
 
@@ -292,7 +294,7 @@ fn print_created(username: &str, slug: &str, id: &str) {
         ok_mark(),
         style(format!("@{username}/{slug}")).cyan().bold(),
     );
-    eprintln!("  {} {}", style("id:").dim(), id);
+    eprintln!("  {} {}", style("id:").dim(), printable(id));
 }
 
 fn print_already_exists(username: &str, slug: &str, id: Option<&str>) {
@@ -303,7 +305,7 @@ fn print_already_exists(username: &str, slug: &str, id: Option<&str>) {
         style("--used set,").dim(),
     );
     if let Some(id) = id {
-        eprintln!("  {} {}", style("id:").dim(), id);
+        eprintln!("  {} {}", style("id:").dim(), printable(id));
     }
 }
 

@@ -19,6 +19,7 @@ use crate::commands::dev::module_meta;
 use crate::commands::{
     DEFAULT_APPS_API_BASE, ENV_APPS_API_URL, ok_mark, resolve_base, session_expired, warn_prefix,
 };
+use crate::http::printable;
 use crate::{credentials, http};
 
 use super::{sanitize_module_id, slug_valid};
@@ -160,7 +161,7 @@ pub(crate) fn run(args: RenameArgs) -> Result<()> {
                     "{} platform catalog renamed {} → {} ({})",
                     ok_mark(),
                     from,
-                    style(&module.slug).cyan().bold(),
+                    style(printable(&module.slug)).cyan().bold(),
                     style(&carried_id).dim()
                 ),
                 Err(ApiError::Unauthenticated) => return Err(session_expired()),

@@ -34,11 +34,11 @@ pub enum ApiError {
     Http(#[from] reqwest::Error),
     #[error("api: decode response: {0}")]
     Decode(#[from] serde_json::Error),
-    #[error("api: unexpected response {status}: {body}")]
+    #[error("api: unexpected response {status}: {}", http::printable(.body))]
     Unexpected { status: u16, body: String },
     /// Server returned a structured error envelope. The `code` is the
     /// machine-readable identifier (e.g. `slug_taken`); callers branch on it.
-    #[error("api: {code}: {message}")]
+    #[error("api: {}: {}", http::printable(.code), http::printable(.message))]
     Server {
         status: u16,
         code: String,
@@ -2177,6 +2177,24 @@ mod tests {
 
     use mockito::Server;
     use serde_json::json;
+
+    #[test]
+    fn a_server_error_envelope_is_shown_without_control_characters() {
+        let envelope = ApiError::Server {
+            status: 400,
+            code: "bad\u{1b}[2J".into(),
+            message: "no\u{7}pe\r".into(),
+        };
+        assert_eq!(envelope.to_string(), "api: bad[2J: nope");
+        let body = ApiError::Unexpected {
+            status: 500,
+            body: "plain\u{1b}[2Jbody".into(),
+        };
+        assert_eq!(
+            body.to_string(),
+            "api: unexpected response 500: plain[2Jbody"
+        );
+    }
 
     #[test]
     fn list_app_installs_preserves_manifest() {

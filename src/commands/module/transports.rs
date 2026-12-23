@@ -34,6 +34,7 @@ use crate::commands::{
     DEFAULT_APPS_API_BASE, DEFAULT_DISPATCH_BASE, ENV_APPS_API_URL, ENV_DISPATCH_URL, resolve_base,
     session_expired,
 };
+use crate::http::printable;
 use crate::{credentials, http};
 
 #[derive(Args)]
@@ -206,28 +207,31 @@ fn print_table(app_slug: &str, rows: &[Row]) {
         let serving = if r.serving.is_empty() {
             style("—".to_string()).dim().to_string()
         } else if r.serving == r.installed {
-            r.serving.clone()
+            printable(&r.serving)
         } else {
             // A pin that resolves to a different version is not an error, but
             // it is the row an operator must look at before re-stamping.
-            style(format!("{} (≠ pin)", r.serving)).yellow().to_string()
+            style(format!("{} (≠ pin)", printable(&r.serving)))
+                .yellow()
+                .to_string()
         };
+        let shown = printable(&r.status);
         let status = match r.status.as_str() {
-            "active" => style(r.status.clone()).green().to_string(),
-            "none" => style(r.status.clone()).dim().to_string(),
-            _ => style(r.status.clone()).yellow().to_string(),
+            "active" => style(shown.clone()).green().to_string(),
+            "none" => style(shown.clone()).dim().to_string(),
+            _ => style(shown.clone()).yellow().to_string(),
         };
         println!(
             "  {:22} {:11} {:11} {:9} {}",
-            r.slug,
-            if r.installed.is_empty() {
+            printable(&r.slug),
+            printable(if r.installed.is_empty() {
                 "—"
             } else {
                 &r.installed
-            },
+            }),
             serving,
             status,
-            r.tunnel.as_deref().unwrap_or("")
+            printable(r.tunnel.as_deref().unwrap_or(""))
         );
     }
     println!(

@@ -127,6 +127,15 @@ MIRRORSTACK_WEB_URL=http://localhost:3000 \
 cargo run -- login
 ```
 
+Which server the tool talks to:
+
+- A `.env` file may name `localhost`, or `https` on `api.mirrorstack.ai`,
+  `account.mirrorstack.ai`, `api.alpha.mirrorstack.ai` or
+  `account.alpha.mirrorstack.ai`. Any other address in it is ignored, with a
+  warning. Set another server in your shell.
+- Any server that is not `localhost` must use `https`.
+- Proxy settings come from your shell only, and `localhost` never uses a proxy.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

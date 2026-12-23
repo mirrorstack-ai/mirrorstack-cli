@@ -38,6 +38,13 @@ pub fn builder(timeout: Duration) -> ClientBuilder {
     Client::builder().timeout(timeout).user_agent(user_agent())
 }
 
+/// Server text without control characters; newlines and tabs stay.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 /// Read a response body into memory with a hard size cap. Truncated
 /// bodies are returned as-is — the caller's parse step fails loudly
 /// rather than silently misinterpreting a partial document. Each
@@ -51,6 +58,12 @@ pub fn read_capped(resp: Response) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_text_loses_its_control_characters() {
+        let text = "a\u{1b}[2Jb\rc\u{8}d\u{7}e\u{9b}f\n\tg";
+        assert_eq!(printable(text), "a[2Jbcdef\n\tg");
+    }
 
     #[test]
     fn user_agent_matches_expected_shape() {

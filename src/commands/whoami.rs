@@ -16,6 +16,7 @@ use clap::Args;
 use crate::api::{self, ApiError};
 use crate::credentials;
 use crate::http;
+use crate::http::printable;
 
 use super::{DEFAULT_API_BASE, ENV_API_URL, resolve_base};
 
@@ -29,14 +30,14 @@ pub fn run(_args: WhoamiArgs) -> Result<()> {
 
     match credentials::with_refresh_retry(&mut creds, |tok| api::me(&client, &api_base, tok)) {
         Ok(id) => {
-            println!("{}", id.email);
+            println!("{}", printable(&id.email));
             if !id.name.is_empty() {
-                println!("  name:  {}", id.name);
+                println!("  name:  {}", printable(&id.name));
             }
             if let Some(slug) = id.slug.as_deref() {
-                println!("  slug:  @{slug}");
+                println!("  slug:  @{}", printable(slug));
             }
-            println!("  id:    {}", id.id);
+            println!("  id:    {}", printable(&id.id));
             Ok(())
         }
         Err(ApiError::Unauthenticated) => Err(anyhow!(

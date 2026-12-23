@@ -5,6 +5,7 @@
 //! every verb's implementation.
 
 use super::*;
+use crate::http::printable;
 
 pub(super) fn run(args: RegisterArgs) -> Result<()> {
     let cwd = args
@@ -37,6 +38,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             "no username set. Visit {web_base}/me to claim one first."
         ));
     };
+    let username = &printable(username);
 
     // Parse go.work to find module directories
     let body =
@@ -149,7 +151,9 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
                 eprintln!(
                     "{} created {}",
                     ok_mark(),
-                    style(format!("@{username}/{}", m.slug)).cyan().bold()
+                    style(format!("@{username}/{}", printable(&m.slug)))
+                        .cyan()
+                        .bold()
                 );
                 m.id
             }
