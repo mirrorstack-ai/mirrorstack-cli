@@ -116,7 +116,7 @@ pub fn exchange_code(
     // RFC 6749 §5.2 error body — map known codes to typed sentinels.
     // Cap body so a hostile endpoint can't OOM us with a giant response.
     let body = read_capped(resp)?;
-    let parsed: ErrorBody = serde_json::from_str(&body).unwrap_or_default();
+    let parsed: ErrorBody = http::server_json(body.as_bytes()).unwrap_or_default();
     match parsed.error.as_deref() {
         Some("invalid_grant") => Err(AuthError::InvalidGrant),
         Some("invalid_request") => Err(AuthError::InvalidRequest),
@@ -132,7 +132,7 @@ pub fn exchange_code(
         }),
         None => Err(AuthError::Unexpected {
             status: status.as_u16(),
-            body,
+            body: http::printable(&body),
         }),
     }
 }

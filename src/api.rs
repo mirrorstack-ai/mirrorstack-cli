@@ -26,6 +26,13 @@ pub struct Identity {
     pub slug: Option<String>,
 }
 
+/// Decode a success response, with its strings made safe to print.
+fn decode<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+) -> Result<T, ApiError> {
+    Ok(http::server_json(&resp.bytes()?)?)
+}
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("not signed in or session expired — run `mirrorstack login` again")]
@@ -108,7 +115,7 @@ pub fn tunnel_token(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<TunnelToken>()?);
+        return decode::<TunnelToken>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(ApiError::Unauthenticated);
@@ -127,7 +134,7 @@ pub fn me(http: &Client, api_base: &str, access_token: &str) -> Result<Identity,
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<Identity>()?);
+        return decode::<Identity>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(ApiError::Unauthenticated);
@@ -158,7 +165,7 @@ pub fn get_module(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(Some(resp.json::<Module>()?));
+        return Ok(Some(decode::<Module>(resp)?));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -187,7 +194,7 @@ pub fn create_module(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<Module>()?);
+        return decode::<Module>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -206,7 +213,7 @@ pub fn create_module(
             });
         }
     };
-    if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<ErrorEnvelope>(&body) {
         return Err(ApiError::Server {
             status: status_u16,
             code: env.error.code,
@@ -215,7 +222,7 @@ pub fn create_module(
     }
     Err(ApiError::Unexpected {
         status: status_u16,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     })
 }
 
@@ -251,7 +258,7 @@ pub fn rename_module_slug(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<Module>()?);
+        return decode::<Module>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -360,7 +367,7 @@ pub fn record_module_version(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleVersion>()?);
+        return decode::<ModuleVersion>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -379,7 +386,7 @@ pub fn record_module_version(
             });
         }
     };
-    if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<ErrorEnvelope>(&body) {
         return Err(ApiError::Server {
             status: status_u16,
             code: env.error.code,
@@ -388,7 +395,7 @@ pub fn record_module_version(
     }
     Err(ApiError::Unexpected {
         status: status_u16,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     })
 }
 
@@ -505,7 +512,7 @@ pub fn get_module_release_state(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleReleaseState>()?);
+        return decode::<ModuleReleaseState>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -550,7 +557,7 @@ pub fn capture_module_version_bundle(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleBundleCapture>()?);
+        return decode::<ModuleBundleCapture>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -661,7 +668,7 @@ pub fn set_module_deploy(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleDeploy>()?);
+        return decode::<ModuleDeploy>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -680,7 +687,7 @@ pub fn set_module_deploy(
             });
         }
     };
-    if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<ErrorEnvelope>(&body) {
         return Err(ApiError::Server {
             status: status_u16,
             code: env.error.code,
@@ -689,7 +696,7 @@ pub fn set_module_deploy(
     }
     Err(ApiError::Unexpected {
         status: status_u16,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     })
 }
 
@@ -749,7 +756,7 @@ pub fn create_module_artifact_upload(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleArtifactUpload>()?);
+        return decode::<ModuleArtifactUpload>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -799,7 +806,7 @@ pub fn finalize_module_artifact(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleArtifact>()?);
+        return decode::<ModuleArtifact>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -853,7 +860,7 @@ pub fn create_app(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<App>()?);
+        return decode::<App>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -869,7 +876,7 @@ pub fn create_app(
             });
         }
     };
-    if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<ErrorEnvelope>(&body) {
         return Err(ApiError::Server {
             status: status_u16,
             code: env.error.code,
@@ -878,7 +885,7 @@ pub fn create_app(
     }
     Err(ApiError::Unexpected {
         status: status_u16,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     })
 }
 
@@ -901,7 +908,7 @@ pub fn get_app(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(Some(resp.json::<App>()?));
+        return Ok(Some(decode::<App>(resp)?));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -960,7 +967,7 @@ pub fn list_app_installs(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<AppInstallList>()?.installs);
+        return Ok(decode::<AppInstallList>(resp)?.installs);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(ApiError::Unauthenticated);
@@ -1034,7 +1041,7 @@ pub fn list_app_module_status(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(Some(resp.json::<Vec<AppModuleStatus>>()?));
+        return Ok(Some(decode::<Vec<AppModuleStatus>>(resp)?));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -1089,7 +1096,7 @@ pub fn list_module_version_history(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<PublishedVersionList>()?.versions);
+        return Ok(decode::<PublishedVersionList>(resp)?.versions);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(ApiError::Unauthenticated);
@@ -1184,7 +1191,9 @@ pub fn update_install_version(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(UpdateOutcome::Updated(Box::new(resp.json::<AppInstall>()?)));
+        return Ok(UpdateOutcome::Updated(Box::new(decode::<AppInstall>(
+            resp,
+        )?)));
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1200,7 +1209,7 @@ pub fn update_install_version(
             });
         }
     };
-    if let Ok(env) = serde_json::from_slice::<UpdateErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<UpdateErrorEnvelope>(&body) {
         if env.error.code == "update_held" {
             return Ok(UpdateOutcome::Held(env.error.blockers));
         }
@@ -1212,7 +1221,7 @@ pub fn update_install_version(
     }
     Err(ApiError::Unexpected {
         status: status_u16,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     })
 }
 
@@ -1425,10 +1434,10 @@ pub fn exchange_deploy_grant(
     let body = http::read_capped(resp)?;
 
     if status.is_success() {
-        return Ok(serde_json::from_slice(&body)?);
+        return Ok(http::server_json(&body)?);
     }
 
-    let Ok(error) = serde_json::from_slice::<DeployGrantErrorBody>(&body) else {
+    let Ok(error) = http::server_json::<DeployGrantErrorBody>(&body) else {
         return Err(DeployGrantError::Unexpected { status: status_u16 });
     };
     let Some((code, message, sub, approval_url)) = error.merged() else {
@@ -1482,7 +1491,7 @@ pub fn create_app_deploy(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<CreatedDeploy>()?);
+        return decode::<CreatedDeploy>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1562,7 +1571,7 @@ pub fn presign_ssr_artifact(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<SSRArtifactPresign>()?);
+        return decode::<SSRArtifactPresign>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1603,7 +1612,7 @@ pub fn finalize_app_deploy(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<DeployStatus>()?);
+        return decode::<DeployStatus>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1648,7 +1657,7 @@ pub fn activate_app_stage(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ActivatedStage>()?);
+        return decode::<ActivatedStage>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1727,7 +1736,7 @@ pub fn presign_dev_bundle(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<DevBundlePresign>()?);
+        return decode::<DevBundlePresign>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1784,7 +1793,7 @@ pub fn confirm_dev_bundle(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<DevBundleConfirmed>()?);
+        return decode::<DevBundleConfirmed>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1875,7 +1884,7 @@ pub fn list_app_module_clients(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<AppModuleClientList>()?.clients);
+        return Ok(decode::<AppModuleClientList>(resp)?.clients);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1929,7 +1938,7 @@ pub fn request_module_client_download(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleClientDownload>()?);
+        return decode::<ModuleClientDownload>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -1983,7 +1992,7 @@ pub fn presign_dev_client(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<DevClientPresign>()?);
+        return decode::<DevClientPresign>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -2030,7 +2039,7 @@ pub fn confirm_dev_client(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<DevClientConfirmed>()?);
+        return decode::<DevClientConfirmed>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -2077,7 +2086,7 @@ pub fn refresh_session(
         .send()?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<RefreshResponse>()?);
+        return decode::<RefreshResponse>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -2138,7 +2147,7 @@ fn envelope_error(resp: Response) -> ApiError {
             };
         }
     };
-    if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(&body) {
+    if let Ok(env) = http::server_json::<ErrorEnvelope>(&body) {
         return ApiError::Server {
             status,
             code: env.error.code,
@@ -2147,7 +2156,7 @@ fn envelope_error(resp: Response) -> ApiError {
     }
     ApiError::Unexpected {
         status,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: http::server_text(&body),
     }
 }
 
@@ -2159,7 +2168,7 @@ fn unexpected_body_error(resp: Response) -> ApiError {
     match http::read_capped(resp) {
         Ok(bytes) => ApiError::Unexpected {
             status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            body: http::server_text(&bytes),
         },
         Err(e) => ApiError::Unexpected {
             status,
@@ -3989,7 +3998,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(error, ApiError::Http(_)), "got {error:?}");
+        assert!(matches!(error, ApiError::Decode(_)), "got {error:?}");
     }
 
     #[test]
@@ -4185,7 +4194,7 @@ mod tests {
             "session-1",
         )
         .unwrap_err();
-        assert!(matches!(error, ApiError::Http(_)), "got {error:?}");
+        assert!(matches!(error, ApiError::Decode(_)), "got {error:?}");
     }
 
     #[test]
@@ -4641,7 +4650,7 @@ pub fn create_module_version_client_upload(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleVersionClientUpload>()?);
+        return decode::<ModuleVersionClientUpload>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -4669,7 +4678,7 @@ pub fn finalize_module_version_client(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleVersionClient>()?);
+        return decode::<ModuleVersionClient>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -4692,7 +4701,7 @@ pub fn create_module_web_bundle_upload(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleWebBundleUpload>()?);
+        return decode::<ModuleWebBundleUpload>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);
@@ -4723,7 +4732,7 @@ pub fn finalize_module_web_bundle(
 
     let status = resp.status();
     if status.is_success() {
-        return Ok(resp.json::<ModuleWebBundle>()?);
+        return decode::<ModuleWebBundle>(resp);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthenticated);

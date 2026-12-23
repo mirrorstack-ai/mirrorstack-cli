@@ -564,7 +564,8 @@ async fn await_register_ack(
                     .payload
                     .ok_or_else(|| anyhow!("register_ack missing payload"))?;
                 return Ok(
-                    serde_json::from_value(payload).context("dev: deserialize register_ack")?
+                    serde_json::from_value(crate::http::printable_value(payload))
+                        .context("dev: deserialize register_ack")?,
                 );
             }
             FrameType::RpcErr => {
@@ -572,7 +573,8 @@ async fn await_register_ack(
                     .payload
                     .ok_or_else(|| anyhow!("rpc.err missing payload"))?;
                 let err: ErrorPayload =
-                    serde_json::from_value(payload).context("dev: deserialize rpc.err")?;
+                    serde_json::from_value(crate::http::printable_value(payload))
+                        .context("dev: deserialize rpc.err")?;
                 return Err(match err.code.as_str() {
                     "module_dev_mode_off" => RegisterError::ModuleDevModeOff { slug: err.slug },
                     "module_not_yours" => RegisterError::ModuleNotYours,

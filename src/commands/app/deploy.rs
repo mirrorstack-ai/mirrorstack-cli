@@ -842,7 +842,7 @@ fn upload_one(client: &Client, target: &api::UploadTarget, path: &Path) -> Resul
         return Err(anyhow!(
             "presigned PUT failed: HTTP {} {}",
             status.as_u16(),
-            String::from_utf8_lossy(&body).trim()
+            http::server_text(&body).trim()
         ));
     }
     Ok(())
