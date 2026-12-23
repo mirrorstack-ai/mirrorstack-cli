@@ -420,6 +420,9 @@ pub struct ModuleReleaseStateVersion {
     #[serde(default)]
     pub yanked_at: Option<String>,
     pub created_at: String,
+    /// The address of the version's pages, empty while it has none.
+    #[serde(default)]
+    pub web_bundle_url: String,
 }
 
 #[derive(Debug, Deserialize)]

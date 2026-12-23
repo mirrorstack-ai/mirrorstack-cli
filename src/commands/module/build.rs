@@ -84,6 +84,7 @@ pub(super) fn run(args: BuildArgs) -> Result<()> {
 
     let candidate = with_spinner("Building release candidate…", || {
         release_candidate::build(CandidateRequest {
+            build_client: !args.offline,
             module_dir: &dir,
             slug: &meta.slug,
             module_id: &module_id,

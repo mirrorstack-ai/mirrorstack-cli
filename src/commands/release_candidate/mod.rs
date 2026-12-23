@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 
+use super::dev::client::{ClientArtifact, package_client};
 use super::dev::release_session::{ConfirmedWeb, load_for_module};
 use super::dev::{WebPipeline, web_pipeline};
 use super::module::artifact;
@@ -55,6 +56,9 @@ pub(crate) struct CandidateRequest<'a> {
     /// `web/package.json`, a `web/esbuild.config.mjs`, or a manifest that
     /// declares a UI surface is an error, never a skipped step.
     pub api_only: bool,
+    /// Also build the module client. A deploy publishes it; an offline
+    /// `module build` does not.
+    pub build_client: bool,
     /// Offline build (SB-C1b): the Go phases run with `GOPROXY=off` against
     /// this prebuilt module cache (absolute path) instead of fetching through
     /// the public proxy into an isolated cache. `None` keeps the public-proxy
@@ -123,12 +127,18 @@ pub(crate) struct ReleaseCandidate {
     bootstrap_sha256: String,
     /// The web bundle built from the frozen snapshot (None: no web surface).
     web_bundle: Option<Vec<u8>>,
+    /// The module client built from the frozen snapshot, when asked for.
+    client: Option<ClientArtifact>,
 }
 
 impl ReleaseCandidate {
     /// The bundle the one-shot build produced, for `module deploy` to upload.
     pub(crate) fn web_bundle(&self) -> Option<&[u8]> {
         self.web_bundle.as_deref()
+    }
+
+    pub(crate) fn client(&self) -> Option<&ClientArtifact> {
+        self.client.as_ref()
     }
 
     /// The receipt `module deploy` sends to the platform (no `bootstrap_sha256`).
@@ -234,6 +244,12 @@ fn build_with(
         .verify_inputs()
         .context("release candidate: web build changed its frozen canonical inputs")?;
 
+    let client = if request.build_client {
+        build_client(runner, &source)?
+    } else {
+        None
+    };
+
     let artifact_view = source.fresh_view("artifact")?;
     let artifact_go = GoEnvironment::new("artifact", request.offline_modcache)?;
     let (artifact_dir, artifact_path, artifact_evidence, bootstrap_sha256) =
@@ -269,7 +285,32 @@ fn build_with(
         _receipt_path: receipt_path,
         bootstrap_sha256,
         web_bundle,
+        client,
     })
+}
+
+/// The module client, built from its own frozen view of the source.
+fn build_client(
+    runner: &dyn ProcessRunner,
+    source: &SourceSnapshot,
+) -> Result<Option<ClientArtifact>> {
+    let view = source.fresh_view("client")?;
+    let client_dir = view.module_dir().join("client");
+    if !client_dir.is_dir() {
+        return Ok(None);
+    }
+    let pipeline = web_pipeline(&client_dir, false).ok_or_else(|| {
+        anyhow!(
+            "release candidate: the module has a client/ project with nothing to build it; declare a non-empty package.json scripts.build that writes client/dist"
+        )
+    })?;
+    install_and_build(runner, &view, &client_dir, pipeline, "client")?;
+    view.verify_inputs()
+        .context("release candidate: client build changed its frozen canonical inputs")?;
+    let artifact = package_client(&client_dir.join("dist")).context(
+        "release candidate: package the built client (scripts.build writes client/dist)",
+    )?;
+    Ok(Some(artifact))
 }
 
 /// The inputs that would start a web build (the same triggers as
@@ -588,6 +629,44 @@ struct BuiltWeb {
     evidence: Option<WebEvidence>,
 }
 
+/// Frozen dependency install, then the project's own build, inside `view`.
+fn install_and_build(
+    runner: &dyn ProcessRunner,
+    view: &BuildView,
+    dir: &Path,
+    pipeline: WebPipeline,
+    label: &str,
+) -> Result<()> {
+    let manager = package_manager(dir)?;
+    web_dependencies::validate(view, dir, manager)?;
+    let install = web_spec(manager.program(), dir, manager)
+        // Dependency installation needs the module's devDependencies (the
+        // shared CSS compiler and esbuild live there), independent of an
+        // ambient production shell.
+        .env("NODE_ENV", "development")
+        .args(manager.install_args())
+        .timeout(Duration::from_secs(600))
+        .limits(1024 * 1024, 1024 * 1024);
+    run_checked(
+        runner,
+        &install,
+        &format!("frozen {label} dependency install"),
+    )?;
+
+    let build = match pipeline {
+        WebPipeline::DeclaredScript(script) => web_spec(manager.program(), dir, manager)
+            .env("NODE_ENV", "production")
+            .args(manager.run_args(script)),
+        WebPipeline::LegacyEsbuild => web_spec("node", dir, manager)
+            .env("NODE_ENV", "production")
+            .args([OsString::from("esbuild.config.mjs")]),
+    }
+    .timeout(Duration::from_secs(600))
+    .limits(1024 * 1024, 1024 * 1024);
+    run_checked(runner, &build, &format!("one-shot {label} release build"))?;
+    Ok(())
+}
+
 fn build_web(
     runner: &dyn ProcessRunner,
     view: &BuildView,
@@ -613,29 +692,7 @@ fn build_web(
         return Ok(None);
     };
 
-    let manager = package_manager(&web_dir)?;
-    web_dependencies::validate(view, &web_dir, manager)?;
-    let install = web_spec(manager.program(), &web_dir, manager)
-        // Dependency installation needs the module's devDependencies (the
-        // shared CSS compiler and esbuild live there), independent of an
-        // ambient production shell.
-        .env("NODE_ENV", "development")
-        .args(manager.install_args())
-        .timeout(Duration::from_secs(600))
-        .limits(1024 * 1024, 1024 * 1024);
-    run_checked(runner, &install, "frozen web dependency install")?;
-
-    let build = match pipeline {
-        WebPipeline::DeclaredScript(script) => web_spec(manager.program(), &web_dir, manager)
-            .env("NODE_ENV", "production")
-            .args(manager.run_args(script)),
-        WebPipeline::LegacyEsbuild => web_spec("node", &web_dir, manager)
-            .env("NODE_ENV", "production")
-            .args([OsString::from("esbuild.config.mjs")]),
-    }
-    .timeout(Duration::from_secs(600))
-    .limits(1024 * 1024, 1024 * 1024);
-    run_checked(runner, &build, "one-shot web release build")?;
+    install_and_build(runner, view, &web_dir, pipeline, "web")?;
 
     let dist = web_dir.join("dist/index.js");
     let dist_relative = dist.strip_prefix(view.root()).map_err(|_| {
@@ -1243,7 +1300,7 @@ fn validate_sha256(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
@@ -1437,6 +1494,9 @@ mod tests {
                     let dist = spec.cwd.join("dist/index.js");
                     fs::create_dir_all(dist.parent().unwrap()).unwrap();
                     fs::write(dist, WEB_BYTES).unwrap();
+                    if spec.cwd.ends_with("client") {
+                        fs::write(spec.cwd.join("dist/index.d.ts"), WEB_BYTES).unwrap();
+                    }
                 }
                 return success(Vec::new());
             }
@@ -1658,6 +1718,7 @@ mod tests {
 
     fn request(module: &Path) -> CandidateRequest<'_> {
         CandidateRequest {
+            build_client: true,
             module_dir: module,
             slug: "user-core",
             module_id: MODULE_ID,
@@ -2027,6 +2088,48 @@ mod tests {
         assert!(!module.join("web/dist").exists());
     }
 
+    /// Give the fixture a client project, plus a build in the working folder,
+    /// which a release leaves alone.
+    fn add_client(module: &Path) {
+        let client = module.join("client");
+        fs::create_dir_all(client.join("dist")).unwrap();
+        for name in ["package.json", "pnpm-lock.yaml"] {
+            fs::copy(module.join("web").join(name), client.join(name)).unwrap();
+        }
+        fs::write(client.join("dist/index.js"), "stale").unwrap();
+        fs::write(client.join("dist/index.d.ts"), "stale").unwrap();
+    }
+
+    #[test]
+    fn the_client_is_built_from_the_frozen_copy() {
+        let (_root, module) = fixture(true, false);
+        add_client(&module);
+        let candidate = build_with(&FakeRunner::default(), request(&module)).unwrap();
+
+        let built = tempfile::tempdir().unwrap();
+        fs::write(built.path().join("index.js"), WEB_BYTES).unwrap();
+        fs::write(built.path().join("index.d.ts"), WEB_BYTES).unwrap();
+        assert_eq!(
+            candidate.client().unwrap().sha256,
+            package_client(built.path()).unwrap().sha256
+        );
+        assert_eq!(
+            fs::read(module.join("client/dist/index.js")).unwrap(),
+            b"stale"
+        );
+    }
+
+    #[test]
+    fn a_client_project_that_cannot_be_built_fails_the_release() {
+        let (_root, module) = fixture(true, false);
+        add_client(&module);
+        fs::write(module.join("client/package.json"), "{}").unwrap();
+        let error = build_with(&FakeRunner::default(), request(&module))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("client/"), "{error:#}");
+    }
+
     #[test]
     fn module_without_a_web_surface_carries_no_bundle() {
         let (_root, module) = fixture(false, false);
@@ -2070,6 +2173,7 @@ mod tests {
 
     fn api_only(module: &Path) -> CandidateRequest<'_> {
         CandidateRequest {
+            build_client: true,
             api_only: true,
             ..request(module)
         }

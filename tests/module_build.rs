@@ -301,6 +301,22 @@ fn module_build_is_credential_free_and_deploy_is_not() {
         "deploy reached the network\n{}",
         text(&deploy)
     );
+
+    // 5. With network, the build checks client/ too, as deploy does.
+    fs::create_dir_all(module.join("client")).unwrap();
+    fs::write(module.join("client/package.json"), "{}").unwrap();
+    let broken = cli(home.path(), &module, &platform)
+        .args(["module", "build", "--module-id", MODULE_ID, "--out"])
+        .arg(scratch.path().join("three"))
+        .output()
+        .unwrap();
+    assert!(!broken.status.success(), "{}", text(&broken));
+    assert!(
+        String::from_utf8_lossy(&broken.stderr)
+            .contains("client/ project with nothing to build it"),
+        "{}",
+        text(&broken)
+    );
 }
 
 #[test]

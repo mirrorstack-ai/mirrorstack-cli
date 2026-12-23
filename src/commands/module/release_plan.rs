@@ -17,6 +17,14 @@ pub(super) struct LocalRelease {
     /// The current command has called the idempotent capture endpoint and a
     /// later owner-state read proved the same non-empty pinned URL.
     pub web_verified: bool,
+    /// The release has pages that this command must upload itself: they were
+    /// built from the frozen source and no dev session captured them.
+    pub pages_required: bool,
+    /// The release has a module client.
+    pub client_required: bool,
+    /// This command has shipped the client, or heard from the platform that it
+    /// already holds one. Release state does not report the client.
+    pub client_verified: bool,
     /// Set only after artifact create explicitly returns
     /// `artifact_storage_unconfigured` in this command.
     pub local_simulation_authorized: bool,
@@ -73,6 +81,8 @@ pub(super) enum Action {
     RecordVersion,
     CaptureWebBundle,
     UploadArtifact,
+    UploadPages,
+    UploadClient,
     Deploy,
     Done,
 }
@@ -140,6 +150,21 @@ pub(super) fn plan(local: &LocalRelease, remote: &RemoteRelease) -> Result<Actio
         // once in this process and prove its result by owner-state reread.
         if next != Action::Done && !local.web_verified {
             return Ok(Action::CaptureWebBundle);
+        }
+    }
+    // Pages and client are steps of their own, checked on every run and before
+    // any deploy, so the next run does what a failed upload left. A local
+    // simulation has no ready artifact and publishes nothing.
+    if version
+        .artifact
+        .as_ref()
+        .is_some_and(|artifact| artifact.status == "ready")
+    {
+        if local.pages_required && version.web_bundle_url.trim().is_empty() {
+            return Ok(Action::UploadPages);
+        }
+        if local.client_required && !local.client_verified {
+            return Ok(Action::UploadClient);
         }
     }
     Ok(next)
@@ -332,6 +357,9 @@ mod tests {
             artifact_sha256: SHA.into(),
             artifact_size_bytes: 42,
             web_required: false,
+            pages_required: false,
+            client_required: false,
+            client_verified: false,
             web_verified: false,
             local_simulation_authorized: false,
             desired_deploy_status: "active".into(),
@@ -566,5 +594,43 @@ mod tests {
             plan(&local(), &false_unready),
             Err(PlanError::ContradictoryState(_))
         ));
+    }
+
+    fn ready_release(deployed: bool) -> (LocalRelease, RemoteRelease) {
+        let mut local = local();
+        local.pages_required = true;
+        local.client_required = true;
+        let shipped = deployed.then(|| deploy("artifact", "active"));
+        (local, present(Some(artifact("ready")), shipped))
+    }
+
+    #[test]
+    fn missing_pages_then_client_come_before_the_deploy_and_after_an_earlier_one() {
+        for deployed in [false, true] {
+            let (mut local, mut remote) = ready_release(deployed);
+            assert_eq!(plan(&local, &remote).unwrap(), Action::UploadPages);
+
+            let RemoteRelease::Present(version) = &mut remote else {
+                unreachable!()
+            };
+            version.web_bundle_url = "https://cdn.example/pages.js".into();
+            assert_eq!(plan(&local, &remote).unwrap(), Action::UploadClient);
+
+            local.client_verified = true;
+            let last = if deployed {
+                Action::Done
+            } else {
+                Action::Deploy
+            };
+            assert_eq!(plan(&local, &remote).unwrap(), last);
+        }
+    }
+
+    #[test]
+    fn a_local_simulation_needs_neither_pages_nor_client() {
+        let (mut local, _) = ready_release(false);
+        local.local_simulation_authorized = true;
+        let remote = present(Some(artifact("missing")), None);
+        assert_eq!(plan(&local, &remote).unwrap(), Action::Deploy);
     }
 }

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use super::release_plan::{
     self, Action, LocalRelease, RemoteArtifact, RemoteDeploy, RemoteRelease, RemoteVersion,
 };
+use crate::commands::dev::client::ClientArtifact;
 use crate::commands::release_candidate::{
     self, CandidateRequest, ReleaseCandidate, ReleaseCandidateReceipt,
 };
@@ -38,6 +39,8 @@ trait CandidateEvidence {
     fn verify_artifact(&self) -> Result<()>;
     /// Bytes of the web bundle built from the frozen snapshot, if any.
     fn web_bundle(&self) -> Option<&[u8]>;
+    /// The module client built from the frozen snapshot, if any.
+    fn client(&self) -> Option<&ClientArtifact>;
 }
 
 impl CandidateEvidence for ReleaseCandidate {
@@ -55,6 +58,10 @@ impl CandidateEvidence for ReleaseCandidate {
 
     fn web_bundle(&self) -> Option<&[u8]> {
         ReleaseCandidate::web_bundle(self)
+    }
+
+    fn client(&self) -> Option<&ClientArtifact> {
+        ReleaseCandidate::client(self)
     }
 }
 
@@ -83,6 +90,8 @@ trait ReleaseOperations {
     fn record_version(&mut self) -> Result<MutationOutcome>;
     fn capture_web_bundle(&mut self) -> Result<MutationOutcome>;
     fn upload_artifact(&mut self) -> Result<MutationOutcome>;
+    fn upload_pages(&mut self) -> Result<MutationOutcome>;
+    fn upload_client(&mut self) -> Result<MutationOutcome>;
     fn deploy(&mut self, mode: api::ModuleDeployMode) -> Result<MutationOutcome>;
     fn wait_before_deploy_settlement_read(&mut self, _poll: usize) {}
 }
@@ -153,12 +162,6 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         return Ok(());
     }
 
-    // 🔴 Local preconditions BEFORE any remote state is touched: the first API
-    // write records an immutable version, so an unbuilt client discovered after
-    // it (the old order) burned the version. The web bundle is frozen into the
-    // candidate below, which is also built before the first write.
-    version_client::preflight(&dir)?;
-
     let mut creds = credentials::load_or_login_hint()?;
     let apps_base = resolve_base(ENV_APPS_API_URL, DEFAULT_APPS_API_BASE);
     let client = http::client(Duration::from_secs(15))?;
@@ -173,6 +176,7 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
             source_version_key: &raw,
             api_only: false,
             offline_modcache: None,
+            build_client: true,
         })
     })?;
     let zip_path = candidate.artifact_path();
@@ -196,6 +200,9 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         artifact_sha256: candidate.receipt().artifact.sha256.clone(),
         artifact_size_bytes: candidate.receipt().artifact.size_bytes,
         web_required: candidate.receipt().web.is_some(),
+        pages_required: candidate.receipt().web.is_none() && candidate.web_bundle().is_some(),
+        client_required: candidate.client().is_some(),
+        client_verified: false,
         web_verified: false,
         local_simulation_authorized: false,
         desired_deploy_status: args.status.as_deref().unwrap_or("active").to_string(),
@@ -210,7 +217,6 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         candidate: &candidate,
         metadata: &metadata,
         zip_path,
-        module_dir: &dir,
         desired_deploy_status: local.desired_deploy_status.clone(),
         last_version_id: None,
         observed_web_url: None,
@@ -238,6 +244,8 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
                 Action::RecordVersion => "record",
                 Action::CaptureWebBundle => "capture-web",
                 Action::UploadArtifact => "upload",
+                Action::UploadPages => "pages",
+                Action::UploadClient => "client",
                 Action::Deploy => "deploy",
                 Action::Done => unreachable!("Done is never a mutation attempt"),
             })
@@ -347,6 +355,8 @@ fn drive_release(
             Action::RecordVersion => operations.record_version()?,
             Action::CaptureWebBundle => operations.capture_web_bundle()?,
             Action::UploadArtifact => operations.upload_artifact()?,
+            Action::UploadPages => operations.upload_pages()?,
+            Action::UploadClient => operations.upload_client()?,
             Action::Deploy => {
                 let mode = deploy_mode_for(&state, local.local_simulation_authorized)?;
                 operations.deploy(mode)?
@@ -355,6 +365,9 @@ fn drive_release(
         };
         if action == Action::CaptureWebBundle && outcome == MutationOutcome::Applied {
             local.web_verified = true;
+        }
+        if action == Action::UploadClient && outcome == MutationOutcome::Applied {
+            local.client_verified = true;
         }
         if outcome == MutationOutcome::StorageUnconfigured {
             local.local_simulation_authorized = true;
@@ -381,7 +394,12 @@ fn drive_release(
                 Action::CaptureWebBundle => {
                     matches!(&reread, RemoteRelease::Present(_)) && next != Action::CaptureWebBundle
                 }
-                Action::UploadArtifact => matches!(next, Action::Deploy | Action::Done),
+                Action::UploadArtifact => matches!(
+                    next,
+                    Action::UploadPages | Action::UploadClient | Action::Deploy | Action::Done
+                ),
+                Action::UploadPages => next != Action::UploadPages,
+                Action::UploadClient => next != Action::UploadClient,
                 Action::Deploy => next == Action::Done,
                 Action::Done => unreachable!(),
             };
@@ -466,10 +484,6 @@ struct ApiReleaseOperations<'a> {
     candidate: &'a dyn CandidateEvidence,
     metadata: &'a ReleaseMetadata,
     zip_path: &'a Path,
-    /// The module source directory, so the deploy can ship the module's own
-    /// web bundle instead of depending on a `--share` session having uploaded
-    /// one. See commands::module::web_bundle.
-    module_dir: &'a Path,
     desired_deploy_status: String,
     last_version_id: Option<String>,
     observed_web_url: Option<String>,
@@ -478,43 +492,25 @@ struct ApiReleaseOperations<'a> {
 }
 
 impl ApiReleaseOperations<'_> {
-    /// Ship the module's own web bundle alongside its Go artifact.
-    ///
-    /// 🔴 A DEPLOY MUST NOT DEPEND ON A DEV TUNNEL. Before this, a version's
-    /// UI could only arrive by the platform promoting an object a
-    /// `mirrorstack dev --share` session had uploaded — so a module deployed
-    /// without one served its UI from a laptop, or not at all. `--share`
-    /// exists to let another device reach a LOCAL module while the tunnel is
-    /// up; its objects are dev-scoped and reaped, and it is not a release
-    /// input.
-    ///
-    /// Non-fatal on purpose: a platform without bundle storage, or one that
-    /// predates these routes, still deploys — exactly the posture the artifact
-    /// leg already takes. A version that already carries a bundle is the
-    /// expected answer when re-deploying unchanged bytes, not a failure.
     /// Ship the module's CLIENT for this version (core-v2 #742).
     ///
     /// 🔴 THIS IS WHAT LETS A CONSUMER CLOSE ITS TUNNEL. Until this existed a
     /// module client lived only behind a live dev tunnel, so an app importing
     /// one — kaohsiung imports `@mirrorstack-ai/modules` — could never stop
-    /// running `mirrorstack dev`. A published version now carries its own.
-    ///
-    /// Non-fatal on the platform's absence, for the same reason the web-bundle
-    /// leg is: a platform without artifact storage, or one predating these
-    /// routes, still deploys. A module with a client project that did not BUILD
-    /// is fatal, and that check is in version_client::locate.
-    fn upload_version_client(&mut self) -> Result<()> {
-        let Some(output_dir) = version_client::locate(self.module_dir)? else {
-            // No client project at all — normal for a headless module.
-            return Ok(());
-        };
+    /// running `mirrorstack dev`. A published version now carries its own, and
+    /// a deploy that cannot publish it fails.
+    fn ship_version_client(&mut self) -> Result<()> {
+        let artifact = self.candidate.client().ok_or_else(|| {
+            anyhow!("planner requested a client upload for a release without a client")
+        })?;
+        let name = format!("{}@{}", self.slug, self.version);
         match version_client::ship(
             self.client,
             self.apps_base,
             &mut self.creds,
             &self.module.id,
             self.version,
-            &output_dir,
+            artifact,
         )? {
             version_client::VersionClientOutcome::Shipped {
                 revision,
@@ -529,27 +525,46 @@ impl ApiReleaseOperations<'_> {
                     style(&revision).dim()
                 );
             }
+            version_client::VersionClientOutcome::AlreadyThere {
+                revision,
+                same_bytes,
+            } => {
+                if same_bytes {
+                    eprintln!(
+                        "{} module client is on the platform -> {}",
+                        ok_mark(),
+                        style(&revision).dim()
+                    );
+                } else {
+                    eprintln!(
+                        "{} {name} already has a different module client ({revision}); versions are immutable so it is unchanged",
+                        warn_prefix()
+                    );
+                }
+            }
             version_client::VersionClientOutcome::StorageUnconfigured => {
-                eprintln!(
-                    "{} no module client was uploaded: this platform has no module artifact storage configured",
-                    warn_prefix()
-                );
+                return Err(anyhow!(
+                    "the module client of {name} was not uploaded: this platform has no module artifact storage configured"
+                ));
             }
             version_client::VersionClientOutcome::EndpointsMissing => {
-                eprintln!(
-                    "{} no module client was uploaded: this platform predates the version-client routes, so consumers still need a dev tunnel",
-                    warn_prefix()
-                );
+                return Err(anyhow!(
+                    "the module client of {name} was not uploaded: this platform has no version-client routes"
+                ));
             }
         }
         Ok(())
     }
 
-    fn upload_web_bundle(&mut self) -> Result<()> {
-        let Some(bundle) = self.candidate.web_bundle() else {
-            // No web surface at all — nothing to ship, and that is normal.
-            return Ok(());
-        };
+    /// Ship the pages built from the frozen source.
+    ///
+    /// 🔴 A DEPLOY MUST NOT DEPEND ON A DEV TUNNEL: it uploads a version's
+    /// pages itself.
+    fn ship_pages(&mut self) -> Result<()> {
+        let bundle = self.candidate.web_bundle().ok_or_else(|| {
+            anyhow!("planner requested a page upload for a release without pages")
+        })?;
+        let name = format!("{}@{}", self.slug, self.version);
         match web_bundle::ship(
             self.client,
             self.apps_base,
@@ -573,26 +588,22 @@ impl ApiReleaseOperations<'_> {
                     style(url).dim()
                 );
             }
+            // The state reread after this step proves whether it is there.
             web_bundle::WebBundleOutcome::AlreadyRecorded => {
                 eprintln!(
-                    "{} {} already has a web bundle; versions are immutable so its UI is unchanged",
-                    ok_mark(),
-                    style(format!("{}@{}", self.slug, self.version))
-                        .cyan()
-                        .bold()
+                    "{} {name} already has a web bundle; versions are immutable so its UI is unchanged",
+                    ok_mark()
                 );
             }
             web_bundle::WebBundleOutcome::StorageUnconfigured => {
-                eprintln!(
-                    "{} no web bundle was uploaded: this platform has no module bundle storage configured",
-                    warn_prefix()
-                );
+                return Err(anyhow!(
+                    "the pages of {name} were not uploaded: this platform has no module bundle storage configured"
+                ));
             }
             web_bundle::WebBundleOutcome::EndpointsMissing => {
-                eprintln!(
-                    "{} no web bundle was uploaded: this platform build has no web-bundle endpoints (the upload route answered 404)",
-                    warn_prefix()
-                );
+                return Err(anyhow!(
+                    "the pages of {name} were not uploaded: this platform has no web-bundle routes"
+                ));
             }
         }
         Ok(())
@@ -606,10 +617,12 @@ impl ApiReleaseOperations<'_> {
             yanked: version.yanked_at.is_some(),
             coherent: receipt.coherent,
             ready: receipt.ready,
+            // The receipt names the pages only when their checksum was recorded
+            // with the version; pages uploaded by a deploy show on the version.
             web_bundle_url: receipt
                 .web
                 .as_ref()
-                .map_or_else(String::new, |web| web.url.clone()),
+                .map_or_else(|| version.web_bundle_url.clone(), |web| web.url.clone()),
             artifact: receipt.artifact.as_ref().map(|artifact| RemoteArtifact {
                 status: artifact.status.clone(),
                 size_bytes: artifact.size_bytes,
@@ -913,12 +926,6 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
                         .cyan()
                         .bold()
                 );
-                self.upload_web_bundle()?;
-                // core-v2 #742 — the client rides the same successful upload as
-                // the bundle. Ordered after it deliberately: a module with a UI
-                // but no client is common, the reverse is not, so the more
-                // common leg reports first.
-                self.upload_version_client()?;
                 Ok(MutationOutcome::Applied)
             }
             artifact::ShipOutcome::StorageUnconfigured => {
@@ -933,6 +940,16 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
             }
             artifact::ShipOutcome::Replan => Ok(MutationOutcome::Replan),
         }
+    }
+
+    fn upload_pages(&mut self) -> Result<MutationOutcome> {
+        self.ship_pages()?;
+        Ok(MutationOutcome::Applied)
+    }
+
+    fn upload_client(&mut self) -> Result<MutationOutcome> {
+        self.ship_version_client()?;
+        Ok(MutationOutcome::Applied)
     }
 
     fn deploy(&mut self, mode: api::ModuleDeployMode) -> Result<MutationOutcome> {
@@ -1478,6 +1495,7 @@ mod release_preparation_tests {
 
     struct TestCandidate {
         receipt: ReleaseCandidateReceipt,
+        pages: Option<&'static [u8]>,
     }
 
     impl CandidateEvidence for TestCandidate {
@@ -1494,6 +1512,10 @@ mod release_preparation_tests {
         }
 
         fn web_bundle(&self) -> Option<&[u8]> {
+            self.pages
+        }
+
+        fn client(&self) -> Option<&ClientArtifact> {
             None
         }
     }
@@ -1540,7 +1562,6 @@ mod release_preparation_tests {
             candidate,
             metadata,
             zip_path: Path::new("unused-test-artifact.zip"),
-            module_dir: Path::new("unused-test-module-dir"),
             desired_deploy_status: "active".to_string(),
             last_version_id: None,
             observed_web_url: None,
@@ -1600,6 +1621,14 @@ mod release_preparation_tests {
             self.mutate(Action::UploadArtifact)
         }
 
+        fn upload_pages(&mut self) -> Result<MutationOutcome> {
+            self.mutate(Action::UploadPages)
+        }
+
+        fn upload_client(&mut self) -> Result<MutationOutcome> {
+            self.mutate(Action::UploadClient)
+        }
+
         fn deploy(&mut self, mode: api::ModuleDeployMode) -> Result<MutationOutcome> {
             self.deploy_modes.push(mode);
             self.mutate(Action::Deploy)
@@ -1610,6 +1639,151 @@ mod release_preparation_tests {
         }
     }
 
+    const PAGES: &[u8] = b"export default 1";
+    const PAGES_URL: &str = "https://cdn.example.test/media/index.js";
+    const VERSION_PATH: &str = "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3";
+
+    type Exchange = (&'static str, &'static str, u16, String);
+
+    /// The release state after a deploy without a dev session: no web receipt,
+    /// since no page checksum was recorded with the version, only the address
+    /// on the version itself.
+    fn state_of_deploy_pages(pages_url: &str, deployed: bool) -> Exchange {
+        let mut receipt = candidate();
+        receipt.web = None;
+        let mut state = matching_state_json(&receipt);
+        state["version"]["web_bundle_url"] = pages_url.into();
+        state["release_receipt"]["artifact"]["status"] = "ready".into();
+        for stamp in ["created_at", "updated_at", "finalized_at"] {
+            state["release_receipt"]["artifact"][stamp] = "2026-08-31T00:00:00Z".into();
+        }
+        state["release_receipt"]["ready"] = true.into();
+        if deployed {
+            state["release_receipt"]["deploy"] =
+                deploy_json(&receipt, api::ModuleDeployMode::Artifact);
+        }
+        ("GET", VERSION_PATH, 200, state.to_string())
+    }
+
+    /// Page upload, then deploy, as the platform answers them.
+    fn upload_pages_and_deploy(put_url: String) -> Vec<Exchange> {
+        let mut receipt = candidate();
+        receipt.web = None;
+        let deploy = deploy_json(&receipt, api::ModuleDeployMode::Artifact);
+        vec![
+            state_of_deploy_pages("", false),
+            (
+                "POST",
+                "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/web-bundle",
+                200,
+                serde_json::json!({ "url": put_url }).to_string(),
+            ),
+            (
+                "POST",
+                "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/web-bundle/finalize",
+                200,
+                serde_json::json!({
+                    "url": PAGES_URL,
+                    "sha256": release_candidate::sha256_hex(PAGES),
+                    "size_bytes": PAGES.len()
+                })
+                .to_string(),
+            ),
+            state_of_deploy_pages(PAGES_URL, false),
+            (
+                "POST",
+                "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3/deploy",
+                200,
+                deploy.to_string(),
+            ),
+            state_of_deploy_pages(PAGES_URL, true),
+        ]
+    }
+
+    /// One `module deploy` of a module with pages, over HTTP.
+    fn run_over_http(exchanges: Vec<Exchange>) -> Result<Vec<Action>> {
+        let mut receipt = candidate();
+        receipt.web = None;
+        let local = LocalRelease {
+            source_sha256: receipt.source_sha256.clone(),
+            manifest_sha256: receipt.manifest.sha256.clone(),
+            artifact_sha256: receipt.artifact.sha256.clone(),
+            artifact_size_bytes: receipt.artifact.size_bytes,
+            pages_required: true,
+            ..planner_local(false)
+        };
+        let (base, server) = spawn_http_sequence(exchanges);
+        let client = http::client(Duration::from_secs(15)).unwrap();
+        let module = test_module();
+        let metadata = test_metadata();
+        let candidate = TestCandidate {
+            receipt,
+            pages: Some(PAGES),
+        };
+        let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
+        let run = drive_release(&mut operations, local)?;
+        server.join().unwrap();
+        Ok(run.attempts)
+    }
+
+    #[test]
+    fn the_first_run_uploads_the_pages_and_deploys() {
+        let mut storage = mockito::Server::new();
+        let put = storage.mock("PUT", "/pages").create();
+        let exchanges = upload_pages_and_deploy(format!("{}/pages", storage.url()));
+        assert_eq!(
+            run_over_http(exchanges).unwrap(),
+            [Action::UploadPages, Action::Deploy]
+        );
+        put.assert();
+    }
+
+    #[test]
+    fn a_failed_page_upload_is_done_by_the_next_run() {
+        let mut storage = mockito::Server::new();
+        let _failing = storage.mock("PUT", "/fails").with_status(500).create();
+        let _working = storage.mock("PUT", "/pages").create();
+        let mut first = upload_pages_and_deploy(format!("{}/fails", storage.url()));
+        first.truncate(2);
+        let error = run_over_http(first).unwrap_err();
+        assert!(error.to_string().contains("HTTP 500"), "{error:#}");
+
+        let second = upload_pages_and_deploy(format!("{}/pages", storage.url()));
+        assert_eq!(
+            run_over_http(second).unwrap(),
+            [Action::UploadPages, Action::Deploy]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_deployed_version_writes_nothing() {
+        let deployed = vec![state_of_deploy_pages(PAGES_URL, true)];
+        assert_eq!(run_over_http(deployed).unwrap(), []);
+    }
+
+    /// An accepted upload that leaves the pages missing fails the deploy.
+    #[test]
+    fn a_deploy_fails_when_the_pages_stay_missing() {
+        let release = RemoteRelease::Present(Box::new(RemoteVersion {
+            immutable_mismatches: Vec::new(),
+            yanked: false,
+            coherent: true,
+            ready: true,
+            web_bundle_url: String::new(),
+            artifact: Some(planner_artifact("ready")),
+            deploy: None,
+        }));
+        let mut local = planner_local(false);
+        local.pages_required = true;
+        let mut operations = FakeOperations::new(
+            vec![release.clone(), release],
+            vec![(Action::UploadPages, MutationOutcome::Applied)],
+        );
+        let error = drive_release(&mut operations, local).unwrap_err();
+        assert!(error.to_string().contains("UploadPages"), "{error}");
+        assert_eq!(operations.attempts, [Action::UploadPages]);
+    }
+
     fn planner_local(web_required: bool) -> LocalRelease {
         LocalRelease {
             source_sha256: "c".repeat(64),
@@ -1617,6 +1791,9 @@ mod release_preparation_tests {
             artifact_sha256: "a".repeat(64),
             artifact_size_bytes: 42,
             web_required,
+            pages_required: false,
+            client_required: false,
+            client_verified: false,
             web_verified: false,
             local_simulation_authorized: false,
             desired_deploy_status: "active".into(),
@@ -1952,6 +2129,7 @@ mod release_preparation_tests {
                 published_at: "2026-08-31T00:00:00Z".to_string(),
                 yanked_at: None,
                 created_at: "2026-08-31T00:00:00Z".to_string(),
+                web_bundle_url: String::new(),
             },
             release_receipt: api::ModuleReleaseReceipt {
                 state: "bound".to_string(),
@@ -2085,8 +2263,15 @@ mod release_preparation_tests {
         candidate: &ReleaseCandidateReceipt,
         mode: api::ModuleDeployMode,
     ) -> api::ModuleDeploy {
+        serde_json::from_value(deploy_json(candidate, mode)).unwrap()
+    }
+
+    fn deploy_json(
+        candidate: &ReleaseCandidateReceipt,
+        mode: api::ModuleDeployMode,
+    ) -> serde_json::Value {
         let artifact_mode = mode == api::ModuleDeployMode::Artifact;
-        serde_json::from_value(serde_json::json!({
+        serde_json::json!({
             "version_id": "version-id",
             "module_id": MODULE_ID,
             "invoke_target": "mirrorstack-module-media",
@@ -2100,8 +2285,7 @@ mod release_preparation_tests {
             "created_at": "2026-08-31T00:00:00Z",
             "updated_at": "2026-08-31T00:00:01Z",
             "release_receipt": operation_receipt_json(candidate)
-        }))
-        .unwrap()
+        })
     }
 
     fn deploy_state(
@@ -2453,6 +2637,7 @@ mod release_preparation_tests {
         let module = test_module();
         let metadata = test_metadata();
         let candidate = TestCandidate {
+            pages: None,
             receipt: local_candidate,
         };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
@@ -2488,7 +2673,10 @@ mod release_preparation_tests {
         let client = http::client(Duration::from_secs(15)).unwrap();
         let module = test_module();
         let metadata = test_metadata();
-        let candidate = TestCandidate { receipt };
+        let candidate = TestCandidate {
+            receipt,
+            pages: None,
+        };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
         assert!(matches!(
             operations.read_state().unwrap(),
@@ -2534,7 +2722,10 @@ mod release_preparation_tests {
         let client = http::client(Duration::from_secs(15)).unwrap();
         let module = test_module();
         let metadata = test_metadata();
-        let candidate = TestCandidate { receipt };
+        let candidate = TestCandidate {
+            receipt,
+            pages: None,
+        };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
         operations.read_state().unwrap();
         assert_eq!(
@@ -2567,7 +2758,10 @@ mod release_preparation_tests {
         let client = http::client(Duration::from_secs(15)).unwrap();
         let module = test_module();
         let metadata = test_metadata();
-        let candidate = TestCandidate { receipt };
+        let candidate = TestCandidate {
+            receipt,
+            pages: None,
+        };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
         operations.read_state().unwrap();
         let error = operations.capture_web_bundle().unwrap_err();
@@ -2597,7 +2791,10 @@ mod release_preparation_tests {
         let client = http::client(Duration::from_secs(15)).unwrap();
         let module = test_module();
         let metadata = test_metadata();
-        let candidate = TestCandidate { receipt };
+        let candidate = TestCandidate {
+            receipt,
+            pages: None,
+        };
         let mut operations = test_api_operations(&client, &base, &module, &candidate, &metadata);
         operations.read_state().unwrap();
         let error = operations.capture_web_bundle().unwrap_err();
