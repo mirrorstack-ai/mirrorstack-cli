@@ -34,16 +34,23 @@ const PLATFORM_HOSTS: [&str; 4] = [
 /// Paths of the known addresses, compared whole.
 const PLATFORM_PATHS: [&str; 5] = ["/", "/account", "/account/", "/dispatch", "/dispatch/"];
 
-/// Proxy and user folder settings are only taken from the shell.
-const SHELL_ONLY_KEYS: [&str; 7] = [
+/// Settings of the person's own computer are only taken from the shell.
+const SHELL_ONLY_KEYS: [&str; 11] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
     "HOME",
     "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_RUNTIME_DIR",
     "APPDATA",
+    "BROWSER",
 ];
+
+/// The same for every name that starts with one of these.
+const SHELL_ONLY_PREFIXES: [&str; 2] = ["LD_", "DYLD_"];
 
 const LOOPBACK_NO_PROXY: &str = "localhost,127.0.0.0/8,::1";
 
@@ -159,7 +166,11 @@ fn first_setting_after(text: &[u8], good: usize) -> usize {
 /// honoured in small letters everywhere.
 fn from_file(key: &str, value: &str) -> Result<String, &'static str> {
     let is = |name: &&str| key.eq_ignore_ascii_case(name);
-    if SHELL_ONLY_KEYS.iter().any(is) {
+    let starts = |prefix: &&str| {
+        key.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    if SHELL_ONLY_KEYS.iter().any(is) || SHELL_ONLY_PREFIXES.iter().any(starts) {
         return Err("this setting is only taken from your shell, not from a .env file");
     }
     let is_address = SIGNED_IN_ADDRESS_KEYS.iter().any(is) || is(&ENV_LOG_DISPATCH_URL);
@@ -345,7 +356,13 @@ mod tests {
 
     #[test]
     fn file_sets_no_shell_only_key() {
-        for name in SHELL_ONLY_KEYS {
+        let more = [
+            "BROWSER",
+            "XDG_DATA_DIRS",
+            "LD_PRELOAD",
+            "DYLD_LIBRARY_PATH",
+        ];
+        for name in SHELL_ONLY_KEYS.into_iter().chain(more) {
             for key in [name.to_string(), name.to_ascii_lowercase()] {
                 assert!(from_file(&key, "http://127.0.0.1:9").is_err(), "{key}");
             }
@@ -357,6 +374,7 @@ mod tests {
         for (key, value) in [
             ("DATABASE_URL", "postgres://db.example.com/app"),
             ("MS_INTERNAL_SECRET", "x"),
+            ("LDAP_URL", "ldap://127.0.0.1"),
             ("MIRRORSTACK_API_URL", ""),
         ] {
             assert_eq!(from_file(key, value).as_deref(), Ok(value), "{key}");

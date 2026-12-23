@@ -136,7 +136,8 @@ Which server the tool talks to:
   warning. Set another server in your shell.
 - A `MIRRORSTACK_*` address on another machine must use `https`, also when your
   shell sets it.
-- Proxy settings come from your shell only, and `localhost` never uses a proxy.
+- Proxy settings and other settings of your computer (`HOME`, `BROWSER`) come from
+  your shell only, and `localhost` never uses a proxy.
 
 ## Contributing
 
