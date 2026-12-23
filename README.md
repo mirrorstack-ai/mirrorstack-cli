@@ -127,6 +127,12 @@ MIRRORSTACK_WEB_URL=http://localhost:3000 \
 cargo run -- login
 ```
 
+What `module deploy` publishes: the program, the pages and the module client,
+all built from the same frozen copy of your source. The client is built with
+`client/package.json`'s `scripts.build`, which must write `client/dist`. If an
+upload fails, run the same command again: it uploads what is still missing, and
+the deploy fails as long as anything is.
+
 Which server the tool talks to:
 
 - A `.env` file may name `localhost`, or `https` on `api.mirrorstack.ai`,
