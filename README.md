@@ -133,7 +133,8 @@ Which server the tool talks to:
   `account.mirrorstack.ai`, `api.alpha.mirrorstack.ai` or
   `account.alpha.mirrorstack.ai`. Any other address in it is ignored, with a
   warning. Set another server in your shell.
-- Any server that is not `localhost` must use `https`.
+- A `MIRRORSTACK_*` address on another machine must use `https`, also when your
+  shell sets it.
 - Proxy settings come from your shell only, and `localhost` never uses a proxy.
 
 ## Contributing
