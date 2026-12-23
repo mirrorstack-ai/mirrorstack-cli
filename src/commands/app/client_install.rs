@@ -144,7 +144,7 @@ pub(super) fn run(args: InstallArgs) -> Result<()> {
     eprintln!(
         "{} watching {} for new client revisions every {}s — ctrl-c to stop",
         ok_mark(),
-        style(&app_slug).cyan(),
+        style(printable(&app_slug)).cyan(),
         interval.as_secs()
     );
     loop {
@@ -717,7 +717,7 @@ fn report_skip(module: &AppModuleClient) {
     let reason = module.reason.as_deref().unwrap_or("unavailable");
     let pinned = format!(
         "installed from published version {}, which carries no client yet",
-        module.installed_version
+        printable(&module.installed_version)
     );
     let explanation = match reason {
         "not_dev_mode" => pinned.as_str(),

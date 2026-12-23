@@ -84,7 +84,7 @@ pub(crate) fn run(args: TransportsArgs) -> Result<()> {
     if rows.is_empty() {
         println!(
             "{} has no installed modules, so there is nothing serving.",
-            style(&app.slug).bold()
+            style(printable(&app.slug)).bold()
         );
         return Ok(());
     }
@@ -192,7 +192,7 @@ fn join(statuses: Vec<api::AppModuleStatus>, installs: Vec<api::AppInstall>) -> 
 fn print_table(app_slug: &str, rows: &[Row]) {
     println!(
         "{} — {} installed modules\n",
-        style(app_slug).bold(),
+        style(printable(app_slug)).bold(),
         rows.len()
     );
     println!(
