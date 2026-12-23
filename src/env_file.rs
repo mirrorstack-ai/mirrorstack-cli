@@ -1,9 +1,11 @@
 //! The project `.env` file, and which server addresses the CLI talks to.
 //!
 //! The nearest `.env` sets project values. It may name a server that is this
-//! machine or one of the platform's own; proxy settings and any other server
-//! come from the shell.
+//! machine or one of the platform's known addresses; proxy settings and any
+//! other server come from the shell.
 
+use std::cell::Cell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
@@ -21,13 +23,16 @@ const SIGNED_IN_ADDRESS_KEYS: [&str; 4] =
 /// Where `dev` ships module logs.
 const ENV_LOG_DISPATCH_URL: &str = "MS_DISPATCH_URL";
 
-/// Whole host names a `.env` may point the CLI at, compared exactly.
+/// Hosts of the known addresses, compared whole.
 const PLATFORM_HOSTS: [&str; 4] = [
     "api.mirrorstack.ai",
     "account.mirrorstack.ai",
     "api.alpha.mirrorstack.ai",
     "account.alpha.mirrorstack.ai",
 ];
+
+/// Paths of the known addresses, compared whole.
+const PLATFORM_PATHS: [&str; 5] = ["/", "/account", "/account/", "/dispatch", "/dispatch/"];
 
 /// Proxy and user folder settings are only taken from the shell.
 const SHELL_ONLY_KEYS: [&str; 7] = [
@@ -68,20 +73,38 @@ fn find_upward() -> Option<PathBuf> {
 /// Apply `path` to the process environment. Process env vars win over the
 /// file, and the first line naming a key wins within it.
 fn load_file(path: PathBuf) {
-    let Ok(lines) = dotenvy::from_path_iter(&path) else {
+    let Ok(text) = std::fs::read(&path) else {
         return;
     };
+    // Some Windows editors start a file with a byte order mark.
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+    let shown = printable(&path.display().to_string());
+    let reached = Cell::new(0);
+    let lines = LineByLine {
+        rest: text,
+        reached: &reached,
+    };
+    let mut good = 0;
     let mut supplied = Vec::new();
-    // Stop at the first line that does not parse, as `dotenvy::from_path` does.
-    for (key, value) in lines.map_while(Result::ok) {
+    for entry in dotenvy::from_read_iter(lines) {
+        // Stop at the first line that does not parse, as `dotenvy::from_path`
+        // does. The warning never quotes it: it may hold a secret.
+        let Ok((key, value)) = entry else {
+            let (warn, line) = (warn_prefix(), first_setting_after(text, good));
+            eprintln!(
+                "{warn} {shown}: line {line} cannot be read; it and the lines after it are ignored"
+            );
+            break;
+        };
+        good = reached.get();
         if std::env::var_os(&key).is_some() {
             continue;
         }
         let value = match from_file(&key, &value) {
             Ok(value) => value,
             Err(why) => {
-                let (warn, key, path) = (warn_prefix(), printable(&key), path.display());
-                eprintln!("{warn} ignoring {key} from {path}: {why}");
+                let (warn, key) = (warn_prefix(), printable(&key));
+                eprintln!("{warn} ignoring {key} from {shown}: {why}");
                 continue;
             }
         };
@@ -90,6 +113,45 @@ fn load_file(path: PathBuf) {
         supplied.push(key);
     }
     commands::record_dotenv(path, supplied);
+}
+
+/// Hands the parser one line per read, so `reached` is the line it has got to.
+struct LineByLine<'a> {
+    rest: &'a [u8],
+    reached: &'a Cell<usize>,
+}
+
+impl Read for LineByLine<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let line = self
+            .rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(self.rest.len(), |end| end + 1);
+        let len = line.min(out.len());
+        out[..len].copy_from_slice(&self.rest[..len]);
+        self.rest = &self.rest[len..];
+        if len > 0 && len == line {
+            self.reached.set(self.reached.get() + 1);
+        }
+        Ok(len)
+    }
+}
+
+/// The number of the line where the entry after line `good` starts: blank and
+/// comment lines are passed over. A value may span lines, so this is not always
+/// the last line the parser read.
+fn first_setting_after(text: &[u8], good: usize) -> usize {
+    let starts_entry = |line: &[u8]| {
+        let start = line.trim_ascii_start();
+        std::str::from_utf8(line).is_err() || !(start.is_empty() || start.starts_with(b"#"))
+    };
+    let passed = text
+        .split(|&byte| byte == b'\n')
+        .skip(good)
+        .position(starts_entry)
+        .unwrap_or(0);
+    good + passed + 1
 }
 
 /// What a `.env` line sets, or why it is ignored. Names are compared without
@@ -105,9 +167,9 @@ fn from_file(key: &str, value: &str) -> Result<String, &'static str> {
         return Ok(value.to_string());
     }
     file_address(value).ok_or(
-        "a .env file may only name this machine (localhost) or an https address of \
-         api./account. on mirrorstack.ai or alpha.mirrorstack.ai; for another server, set it \
-         in your shell",
+        "a .env file may only name this machine (localhost) or a known address: https on \
+         api./account. of mirrorstack.ai or alpha.mirrorstack.ai, alone or with /account or \
+         /dispatch; for another server, set it in your shell",
     )
 }
 
@@ -123,15 +185,20 @@ fn file_address(value: &str) -> Option<String> {
     }
     let trusted = match url.scheme() {
         "http" => is_loopback(&url),
-        "https" => {
-            is_loopback(&url)
-                || url
-                    .host_str()
-                    .is_some_and(|host| PLATFORM_HOSTS.contains(&host))
-        }
+        "https" => is_loopback(&url) || is_known_address(&url),
         _ => false,
     };
     trusted.then(|| url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The known addresses. The parsed form is compared: `..` is already resolved
+/// there, an encoded slash is still encoded and the default port is dropped.
+fn is_known_address(url: &Url) -> bool {
+    url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| PLATFORM_HOSTS.contains(&host))
+        && PLATFORM_PATHS.contains(&url.path())
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -195,6 +262,9 @@ mod tests {
             "https://api.alpha.mirrorstack.ai",
             "https://account.alpha.mirrorstack.ai",
             "HTTPS://API.MirrorStack.AI",
+            "https://api.mirrorstack.ai:443",
+            "http://localhost:8081/any/path",
+            "https://localhost:8443/any/path",
             "http://localhost:8081",
             "http://127.0.0.1:8082",
             "http://[::1]:8083",
@@ -202,6 +272,12 @@ mod tests {
         ] {
             for key in SIGNED_IN_ADDRESS_KEYS {
                 assert!(from_file(key, value).is_ok(), "{key}={value}");
+            }
+        }
+        for host in PLATFORM_HOSTS {
+            for path in ["", "/", "/account", "/account/", "/dispatch", "/dispatch/"] {
+                let value = format!("https://{host}{path}");
+                assert!(from_file(ENV_API_URL, &value).is_ok(), "{value}");
             }
         }
     }
@@ -230,12 +306,40 @@ mod tests {
             "file:///etc/hosts",
             "api.mirrorstack.ai",
         ] {
-            for key in SIGNED_IN_ADDRESS_KEYS
-                .into_iter()
-                .chain([ENV_LOG_DISPATCH_URL, "mirrorstack_api_url"])
-            {
-                assert!(from_file(key, value).is_err(), "{key}={value}");
+            assert_refused(value);
+        }
+        for host in PLATFORM_HOSTS {
+            for rest in [
+                "/other",
+                "/v1",
+                "/Account",
+                "//account",
+                "/account/other",
+                "/dispatch/other",
+                "/accounts",
+                "/account/../other",
+                "/dispatch/%2e%2e/other",
+                "/account%2Fother",
+                "/account%2F..%2Fother",
+                "/account%5Cother",
+                ":8443",
+                ":8443/account",
+                "?x=1",
+                "/account?",
+                "/account#x",
+            ] {
+                assert_refused(&format!("https://{host}{rest}"));
             }
+            assert_refused(&format!("https://user@{host}/account"));
+        }
+    }
+
+    fn assert_refused(value: &str) {
+        for key in SIGNED_IN_ADDRESS_KEYS
+            .into_iter()
+            .chain([ENV_LOG_DISPATCH_URL, "mirrorstack_api_url"])
+        {
+            assert!(from_file(key, value).is_err(), "{key}={value}");
         }
     }
 

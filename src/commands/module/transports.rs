@@ -34,7 +34,7 @@ use crate::commands::{
     DEFAULT_APPS_API_BASE, DEFAULT_DISPATCH_BASE, ENV_APPS_API_URL, ENV_DISPATCH_URL, resolve_base,
     session_expired,
 };
-use crate::http::printable;
+use crate::http::{printable, printable_json};
 use crate::{credentials, http};
 
 #[derive(Args)]
@@ -77,7 +77,7 @@ pub(crate) fn run(args: TransportsArgs) -> Result<()> {
     let (app, rows) = collect(&client, &apps_base, &dispatch_base, &mut creds, &args.app)?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        println!("{}", printable_json(&rows)?);
         return Ok(());
     }
 

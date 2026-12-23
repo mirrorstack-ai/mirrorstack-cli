@@ -45,6 +45,22 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Pretty JSON for the terminal. `serde_json` escapes only what is below
+/// U+0020; the control characters from U+007F to U+009F are escaped here. They
+/// occur only inside strings, so the result is the same JSON.
+pub fn printable_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// Read a response body into memory with a hard size cap. Truncated
 /// bodies are returned as-is — the caller's parse step fails loudly
 /// rather than silently misinterpreting a partial document. Each
@@ -63,6 +79,20 @@ mod tests {
     fn server_text_loses_its_control_characters() {
         let text = "a\u{1b}[2Jb\rc\u{8}d\u{7}e\u{9b}f\n\tg";
         assert_eq!(printable(text), "a[2Jbcdef\n\tg");
+    }
+
+    #[test]
+    fn printed_json_escapes_every_control_character() {
+        let value = serde_json::json!({"name": "a\u{1b}b\u{7f}c\u{80}d\u{9b}e\u{9f}f é"});
+        let json = printable_json(&value).unwrap();
+        assert!(
+            !json.chars().any(|c| c.is_control() && c != '\n'),
+            "{json:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            value
+        );
     }
 
     #[test]

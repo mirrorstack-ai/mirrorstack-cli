@@ -129,9 +129,10 @@ cargo run -- login
 
 Which server the tool talks to:
 
-- A `.env` file may name `localhost`, or `https` on `api.mirrorstack.ai`,
-  `account.mirrorstack.ai`, `api.alpha.mirrorstack.ai` or
-  `account.alpha.mirrorstack.ai`. Any other address in it is ignored, with a
+- A `.env` file may name `localhost`, or a known address of the platform:
+  `https` on `api.mirrorstack.ai`, `account.mirrorstack.ai`,
+  `api.alpha.mirrorstack.ai` or `account.alpha.mirrorstack.ai`, alone or with
+  `/account` or `/dispatch`. Any other address in it is ignored, with a
   warning. Set another server in your shell.
 - A `MIRRORSTACK_*` address on another machine must use `https`, also when your
   shell sets it.

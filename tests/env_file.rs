@@ -182,3 +182,32 @@ fn server_text_is_printed_without_control_characters() {
         assert!(!printed.trim().is_empty(), "{status}");
     }
 }
+
+#[test]
+fn an_env_file_with_a_byte_order_mark_is_read() {
+    let server = Recorder::start("200 OK", IDENTITY);
+    let sandbox = Sandbox::new(&format!(
+        "\u{feff}# local stack\r\nMIRRORSTACK_API_URL={}\r\n",
+        server.url
+    ));
+
+    let out = sandbox.whoami(&[]);
+
+    assert_eq!(server.seen().len(), 1, "{}", text(&out.stderr));
+}
+
+#[test]
+fn a_line_that_stops_the_reading_is_named_by_its_number() {
+    let server = Recorder::start("200 OK", IDENTITY);
+    let sandbox = Sandbox::new(&format!(
+        "MIRRORSTACK_API_URL={}\nTWO=\"one\ntwo\"\n\n# note\nKEY=\"hunter2\nmore\n",
+        server.url
+    ));
+
+    let out = sandbox.whoami(&[]);
+
+    let warned = text(&out.stderr);
+    assert!(warned.contains("line 6 cannot be read"), "{warned}");
+    assert!(!warned.contains("hunter2"), "{warned}");
+    assert_eq!(server.seen().len(), 1, "{warned}");
+}

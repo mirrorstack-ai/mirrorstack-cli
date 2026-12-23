@@ -5,7 +5,7 @@ use clap::Args;
 use console::style;
 
 use crate::commands::{ok_mark, warn_prefix};
-use crate::http::printable;
+use crate::http::{printable, printable_json};
 
 pub(crate) mod index;
 pub(crate) mod resolve;
@@ -82,7 +82,7 @@ pub(crate) fn run(args: CapabilitiesArgs) -> Result<()> {
         report = index::filter_host(report, host);
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", printable_json(&report)?);
     } else {
         print_human(&source, &report);
     }
