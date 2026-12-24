@@ -5,6 +5,7 @@
 //! implementation.
 
 use super::*;
+use crate::http::printable;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
@@ -255,10 +256,10 @@ pub(super) fn run(args: DeployArgs) -> Result<()> {
         .as_ref()
         .map(|deploy| &deploy.invoke_target)
     {
-        eprintln!("  {} {}", style("target:").dim(), target);
+        eprintln!("  {} {}", style("target:").dim(), printable(target));
     }
-    eprintln!("  {} {}", style("mode:").dim(), deploy.mode);
-    eprintln!("  {} {}", style("status:").dim(), deploy.status);
+    eprintln!("  {} {}", style("mode:").dim(), printable(&deploy.mode));
+    eprintln!("  {} {}", style("status:").dim(), printable(&deploy.status));
     Ok(())
 }
 
@@ -526,7 +527,7 @@ impl ApiReleaseOperations<'_> {
                 eprintln!(
                     "{} uploaded module client ({size_bytes} bytes) -> {}",
                     ok_mark(),
-                    style(&revision).dim()
+                    style(printable(&revision)).dim()
                 );
             }
             version_client::VersionClientOutcome::StorageUnconfigured => {
@@ -569,8 +570,8 @@ impl ApiReleaseOperations<'_> {
                 eprintln!(
                     "{} uploaded web bundle ({size_bytes} bytes, sha256 {}) -> {}",
                     ok_mark(),
-                    style(&sha256[..sha256.len().min(12)]).dim(),
-                    style(url).dim()
+                    style(printable(&sha256[..sha256.len().min(12)])).dim(),
+                    style(printable(&url)).dim()
                 );
             }
             web_bundle::WebBundleOutcome::AlreadyRecorded => {
@@ -841,7 +842,7 @@ impl ReleaseOperations for ApiReleaseOperations<'_> {
                         .cyan()
                         .bold()
                 );
-                eprintln!("  {} {}", style("id:").dim(), recorded.id);
+                eprintln!("  {} {}", style("id:").dim(), printable(&recorded.id));
                 for line in changelog_preview(&self.metadata.changelog["default"], 3) {
                     eprintln!("  {} {line}", style("│").dim());
                 }
@@ -2462,6 +2463,29 @@ mod release_preparation_tests {
         assert!(
             error.to_string().contains("bound source receipt"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_readme_with_windows_line_ends_passes_the_state_check() {
+        let receipt = candidate();
+        let text = BTreeMap::from([("default".to_string(), "# Media\r\nTwo lines".to_string())]);
+        let mut stored = matching_state_json(&receipt);
+        stored["version"]["readme"] = serde_json::json!(text);
+        stored["version"]["changelog"] = serde_json::json!(text);
+        let path = "/v1/modules/11111111-1111-1111-1111-111111111111/versions/1.2.3";
+        let (base, server) = spawn_http_sequence(vec![("GET", path, 200, stored.to_string())]);
+        let client = http::client(Duration::from_secs(15)).unwrap();
+        let module = test_module();
+        let mut metadata = test_metadata();
+        metadata.readme = text.clone();
+        metadata.changelog = text;
+        let state =
+            api::get_module_release_state(&client, &base, "token", &module.id, VERSION).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            immutable_metadata_mismatches(&state.version, &metadata),
+            Vec::<String>::new()
         );
     }
 

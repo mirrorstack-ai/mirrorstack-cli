@@ -47,6 +47,7 @@ use super::{ok_mark, warn_prefix, web_pipeline};
 use crate::api::{self, ApiError, DevBundlePresignInput};
 use crate::credentials::{self, Credentials};
 use crate::http;
+use crate::http::printable;
 
 /// Built web bundle path, relative to a module's directory. The module's
 /// discovered web pipeline writes the bundle here.
@@ -618,7 +619,7 @@ fn share_once(
                 "{} [{}] shared web bundle → {}",
                 ok_mark(),
                 style(&target.slug).cyan(),
-                style(confirmed.url).dim()
+                style(printable(&confirmed.url)).dim()
             );
         }
         Err(e) => {

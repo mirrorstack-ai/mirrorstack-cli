@@ -13,6 +13,7 @@ use console::style;
 use crate::api::{self, ApiError};
 use crate::credentials::{self, LoadError};
 use crate::http;
+use crate::http::printable;
 
 use super::{DEFAULT_API_BASE, ENV_API_URL, ok_mark, resolve_base, warn_prefix};
 
@@ -51,8 +52,9 @@ pub fn run(_args: LogoutArgs) -> Result<()> {
 
     if let Some(reason) = server_warn {
         eprintln!(
-            "{} server revoke failed ({reason}); local credentials wiped.",
+            "{} server revoke failed ({}); local credentials wiped.",
             warn_prefix(),
+            printable(&reason)
         );
         eprintln!(
             "  {}",

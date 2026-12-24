@@ -44,6 +44,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
 use console::style;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use reqwest::blocking::Client;
@@ -52,6 +53,7 @@ use super::{
     DEFAULT_APPS_API_BASE, DEFAULT_DISPATCH_BASE, ENV_APPS_API_URL, ENV_DISPATCH_URL, ok_mark,
     resolve_base, session_expired, warn_prefix,
 };
+use crate::http::printable;
 use crate::{api, credentials, http};
 
 pub(crate) mod client;
@@ -1243,8 +1245,7 @@ fn check_contributions(
     for slug in pending.keys() {
         let reason = last_reason
             .get(slug)
-            .cloned()
-            .unwrap_or_else(|| "no response".into());
+            .map_or_else(|| "no response".into(), |reason| printable(reason));
         eprintln!(
             "{} contribution check skipped {slug} ({reason})",
             warn_prefix()
@@ -1254,7 +1255,7 @@ fn check_contributions(
         return Ok(CheckOutcome::Complete);
     }
 
-    let report = index::classify(&resolved);
+    let report = printable_report(&resolved);
     // A contribution into a host outside this workspace is legal in dev — the
     // install-time gate is what checks those.
     for diagnostic in report
@@ -1330,6 +1331,23 @@ fn check_contributions(
         );
     }
     Ok(CheckOutcome::Complete)
+}
+
+/// The contribution report as `dev` prints it: modules write these names and
+/// texts, so they lose their control characters after being compared.
+fn printable_report(
+    resolved: &[crate::commands::module::capabilities::index::Resolved],
+) -> crate::commands::module::capabilities::index::Report {
+    let mut report = crate::commands::module::capabilities::index::classify(resolved);
+    for diagnostic in &mut report.diagnostics {
+        diagnostic.module = printable(&diagnostic.module);
+        diagnostic.detail = printable(&diagnostic.detail);
+    }
+    for slot in &mut report.slots {
+        slot.host = printable(&slot.host);
+        slot.key = printable(&slot.key);
+    }
+    report
 }
 
 /// Own one module's build → run → watch → restart loop.
@@ -2056,7 +2074,7 @@ fn open_tunnels(
             ok_mark(),
             style(m.dir.display()).cyan(),
             style(&module_local_url).dim(),
-            style(&session.handle.session_id).dim()
+            style(printable(&session.handle.session_id)).dim()
         );
         print_reach_line(&session.handle.shared);
 
@@ -2139,6 +2157,13 @@ fn dev_mode_off_hint(dispatch_base: &str, slug: Option<&str>) -> anyhow::Error {
     anyhow!("dev: module dev_mode disabled — re-run after enabling it")
 }
 
+/// What a module name keeps as it is inside a console address.
+const SLUG_AS_IS: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 /// Derive the dev-console web URL from the dispatch HTTP URL.
 /// localhost/127.0.0.1 → http://localhost:3001; production
 /// (`api.<host>`) → `https://apps.<host>`; anything else falls back to
@@ -2156,7 +2181,11 @@ fn dev_console_url(dispatch_base: &str, slug: Option<&str>) -> String {
         _ => "https://apps.mirrorstack.ai".to_string(),
     };
     match slug {
-        Some(s) if !s.is_empty() => format!("{base}/dev/module/{s}/dev"),
+        // The name is the server's text and this address is printed and opened.
+        Some(s) if !s.is_empty() => {
+            let s = utf8_percent_encode(s, SLUG_AS_IS);
+            format!("{base}/dev/module/{s}/dev")
+        }
         _ => format!("{base}/dev"),
     }
 }
@@ -2183,6 +2212,61 @@ fn mint_internal_secrets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_module_name_is_encoded_in_the_console_address() {
+        let url = |slug| dev_console_url("https://api.mirrorstack.ai", Some(slug));
+        assert_eq!(
+            url("a\u{1b}[2J/\u{9b}"),
+            "https://apps.mirrorstack.ai/dev/module/a%1B%5B2J%2F%C2%9B/dev"
+        );
+        assert_eq!(
+            url("user-core_1.x~"),
+            "https://apps.mirrorstack.ai/dev/module/user-core_1.x~/dev"
+        );
+    }
+
+    #[test]
+    fn the_contribution_report_has_no_control_characters() {
+        use crate::commands::module::capabilities::index::{Resolved, Tier};
+
+        let module = |slug: &str, manifest: serde_json::Value| Resolved {
+            slug: slug.into(),
+            id: slug.into(),
+            version: "0.1.0".into(),
+            tier: Tier::L,
+            manifest: serde_json::from_value(manifest).unwrap(),
+        };
+        let report = printable_report(&[
+            module(
+                "host\u{7}",
+                serde_json::json!({"provides": [{"key": "key\r\u{9b}"}]}),
+            ),
+            module(
+                "guest\u{1b}",
+                serde_json::json!({
+                    "contributesTo": [{"host": "host\u{7}", "slot": "none\u{8}"}]
+                }),
+            ),
+        ]);
+
+        let slots = report.slots.iter().flat_map(|s| [&s.host, &s.key]);
+        let diagnostics = report
+            .diagnostics
+            .iter()
+            .flat_map(|d| [&d.module, &d.detail]);
+        let printed: Vec<&String> = slots.chain(diagnostics).collect();
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == "slot_unknown"),
+            "{printed:?}"
+        );
+        assert!(
+            printed
+                .iter()
+                .all(|text| !text.chars().any(char::is_control)),
+            "{printed:?}"
+        );
+    }
 
     fn install_test_publication(
         root: &Path,
