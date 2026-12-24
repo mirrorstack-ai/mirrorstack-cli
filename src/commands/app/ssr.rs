@@ -327,7 +327,7 @@ mod tests {
         let file = File::open(&zip_path).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert_eq!(
@@ -368,12 +368,39 @@ mod tests {
         let file = File::open(&zip_path).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         assert!(
             !names.iter().any(|n| n.starts_with("public")),
             "no public/ entry expected, got {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_dir_writes_fixed_modes_and_times() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = TempDir::new().unwrap();
+        write(src.path(), "bin/run", "x");
+        write(src.path(), "data", "y");
+        for (rel, mode) in [("bin/run", 0o755), ("data", 0o600)] {
+            fs::set_permissions(src.path().join(rel), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let out = TempDir::new().unwrap();
+        let zip_path = out.path().join("a.zip");
+        zip_dir(src.path(), &zip_path).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let got: Vec<_> = (0..archive.len())
+            .map(|i| {
+                let e = archive.by_index(i).unwrap();
+                assert_eq!(e.last_modified(), Some(zip::DateTime::default()));
+                (e.name().unwrap().to_string(), e.unix_mode().unwrap())
+            })
+            .collect();
+        let want = [("bin/", 0o40755), ("bin/run", 0o100755), ("data", 0o100600)];
+        assert_eq!(got, want.map(|(n, m)| (n.to_string(), m)));
     }
 
     #[cfg(unix)]

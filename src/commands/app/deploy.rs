@@ -1195,7 +1195,7 @@ mod tests {
         let mut archive =
             zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("uploaded bytes are a zip");
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert!(names.contains(&"run.sh".to_string()), "{names:?}");
