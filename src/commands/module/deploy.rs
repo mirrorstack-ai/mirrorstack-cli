@@ -450,6 +450,24 @@ fn deploy_mode_for(
     ))
 }
 
+/// What a deploy says about a client the platform already holds. The revision
+/// is server text.
+fn existing_client_line(name: &str, revision: &str, same_bytes: bool) -> String {
+    let revision = printable(revision);
+    if same_bytes {
+        format!(
+            "{} module client is on the platform -> {}",
+            ok_mark(),
+            style(&revision).dim()
+        )
+    } else {
+        format!(
+            "{} {name} already has a different module client ({revision}); versions are immutable so it is unchanged",
+            warn_prefix()
+        )
+    }
+}
+
 /// A deploy POST can continue provisioning after the client loses its
 /// response. An old snapshot therefore never authorizes another POST: only
 /// bounded owner-state reads may prove completion in this process.
@@ -541,18 +559,7 @@ impl ApiReleaseOperations<'_> {
                 revision,
                 same_bytes,
             } => {
-                if same_bytes {
-                    eprintln!(
-                        "{} module client is on the platform -> {}",
-                        ok_mark(),
-                        style(&revision).dim()
-                    );
-                } else {
-                    eprintln!(
-                        "{} {name} already has a different module client ({revision}); versions are immutable so it is unchanged",
-                        warn_prefix()
-                    );
-                }
+                eprintln!("{}", existing_client_line(&name, &revision, same_bytes));
             }
             version_client::VersionClientOutcome::StorageUnconfigured => {
                 return Err(anyhow!(
@@ -1959,6 +1966,18 @@ mod release_preparation_tests {
             artifact: Some(planner_artifact(artifact_status)),
             deploy,
         }))
+    }
+
+    /// The revision of a client the platform already holds is server text.
+    #[test]
+    fn a_held_client_revision_is_printed_without_control_characters() {
+        let revision = "sha256:ab\u{1b}[2J\rcd\u{9b}ef";
+        for same_bytes in [true, false] {
+            let line = existing_client_line("demo@v1.0.0", revision, same_bytes);
+            assert!(line.contains("sha256:ab[2Jcdef"), "{line:?}");
+            assert!(!line.contains("\u{1b}[2J"), "{line:?}");
+            assert!(!line.contains(['\r', '\u{9b}']), "{line:?}");
+        }
     }
 
     #[test]
