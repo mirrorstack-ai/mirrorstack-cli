@@ -21,7 +21,7 @@ use reqwest::blocking::Client;
 use crate::api::{self, ApiError};
 use crate::commands::dev::client::package_client;
 use crate::credentials::{self, Credentials};
-use crate::http;
+use crate::http::{self, printable_start};
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const CODE_CLIENT_UNCONFIGURED: &str = "version_client_unsupported";
@@ -136,8 +136,8 @@ pub(crate) fn ship(
             if !client.sha256.is_empty() && client.sha256 != artifact.sha256 {
                 return Err(anyhow!(
                     "the platform stored a different client than we uploaded (ours {}, theirs {}) — refusing to report a revision we cannot vouch for",
-                    &artifact.sha256[..artifact.sha256.len().min(12)],
-                    &client.sha256[..client.sha256.len().min(12)]
+                    printable_start(&artifact.sha256, 12),
+                    printable_start(&client.sha256, 12)
                 ));
             }
             Ok(VersionClientOutcome::Shipped {

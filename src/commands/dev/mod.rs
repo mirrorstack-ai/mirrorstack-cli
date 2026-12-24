@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, IsTerminal, Read};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,13 +131,14 @@ pub struct DevArgs {
     /// required for them.
     #[arg(long)]
     tunnel: bool,
-    /// Base URL for tunnel routing. Default: http://localhost.
+    /// Base URL for tunnel routing. Default: http://localhost:9080.
     #[arg(long)]
     local_url: Option<String>,
     /// Pick a free host port for the runner instead of failing when 9080 is
     /// taken, and register the tunnel's local_url with that port. The chosen
     /// port reaches compose as `MS_DEV_PORT` (publish it as
-    /// `"${MS_DEV_PORT:-9080}:8080"`). Cannot be combined with --local-url.
+    /// `"127.0.0.1:${MS_DEV_PORT:-9080}:8080"`, for this machine only).
+    /// Cannot be combined with --local-url.
     #[arg(long, conflicts_with = "local_url")]
     auto_port: bool,
     /// Run all registered modules directly (used inside Docker runner).
@@ -198,6 +200,22 @@ pub(crate) const INTERNAL_PORT_BASE: u16 = 18080;
 const LR_HUB_PORT: u16 = 8089;
 const LR_PORT_BASE: u16 = LR_HUB_PORT + 1;
 pub(crate) const PROXY_PORT_DEFAULT: u16 = 8080;
+
+/// Where the runner's dev-proxy and livereload hub listen. In a container they
+/// must take every interface or the published ports reach nothing; on a bare
+/// machine only that machine may connect.
+fn listen_ip(in_container: bool) -> Ipv4Addr {
+    if in_container {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    }
+}
+
+/// Docker writes `/.dockerenv` into its containers, Podman `/run/.containerenv`.
+fn in_container() -> bool {
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+}
 
 /// Route prefix multiplexing modules on one port. The proxy parses it off
 /// incoming targets and tunnel registration embeds it in each module's
@@ -807,37 +825,39 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
         return Err(error);
     }
 
-    if !dead_slugs.is_empty() {
-        eprintln!(
-            "{} {} of {} tunnel(s) were permanently offline this session: {}",
-            warn_prefix(),
-            dead_slugs.len(),
-            tunnel_count,
-            dead_slugs.join(", ")
-        );
-    }
-
-    if !compose_status.success() {
-        return Err(anyhow!(
+    let compose = if compose_status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
             "docker compose exited with status {}",
             compose_status
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".into())
-        ));
-    }
+        ))
+    };
+    session_result(compose, &dead_slugs, tunnel_count)
+}
 
-    // A dev session whose tunnels all died served nothing, however clean
-    // compose's own exit was. Exit non-zero so scripts and CI see it — the
-    // whole complaint was that every local signal said "fine".
-    if tunnel_count > 0 && dead_slugs.len() == tunnel_count {
-        return Err(anyhow!(
-            "dev: every tunnel went permanently offline ({}). Routed calls returned 503 tunnel_offline and ms.Emit returned 403 unknown_sender for the rest of the session. Re-run `mirrorstack dev --tunnel`.",
-            dead_slugs.join(", ")
-        ));
+/// What the session ends with. One that lost a tunnel did not do what was
+/// asked, however clean compose's own exit was: exit non-zero so scripts and CI
+/// see it. A compose failure stays the error; the lost tunnels are still said.
+fn session_result(compose: Result<()>, dead_slugs: &[String], tunnel_count: usize) -> Result<()> {
+    if dead_slugs.is_empty() {
+        return compose;
     }
-
-    Ok(())
+    let lost = anyhow!(
+        "dev: {} of {tunnel_count} tunnel(s) went permanently offline this session: {}. Routed calls to them returned 503 tunnel_offline and their ms.Emit returned 403 unknown_sender. Re-run `mirrorstack dev --tunnel`.",
+        dead_slugs.len(),
+        dead_slugs.join(", ")
+    );
+    match compose {
+        Ok(()) => Err(lost),
+        Err(error) => {
+            eprintln!("{} {lost}", warn_prefix());
+            Err(error)
+        }
+    }
 }
 
 /// Build the `--share` watcher's target list from the ready modules: one
@@ -1062,7 +1082,11 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
     if !lr_upstreams.is_empty() {
         // Best-effort: a taken :8089 only costs the browser auto-reload.
         match livereload::spawn(LR_HUB_PORT, lr_upstreams, stop.clone()) {
-            Ok(p) => eprintln!("{} livereload hub on :{p} (all web modules)", ok_mark()),
+            Ok(addr) => eprintln!(
+                "{} livereload hub on :{} (all web modules)",
+                ok_mark(),
+                addr.port()
+            ),
             Err(e) => eprintln!("{} livereload hub unavailable: {e:#}", style("!").yellow()),
         }
     }
@@ -1072,7 +1096,7 @@ fn run_inner(root: &Path, args: &DevArgs) -> Result<()> {
     eprintln!(
         "{} dev-proxy listening on :{} ({} routes)",
         ok_mark(),
-        proxy_port,
+        proxy_port.port(),
         route_count
     );
 
@@ -2051,8 +2075,12 @@ fn open_tunnels(
             .await
         }) {
             Ok(h) => h,
-            Err(tunnel::RegisterError::ModuleDevModeOff { slug }) => {
-                return Err(dev_mode_off_hint(&dispatch_base, slug.as_deref()));
+            Err(tunnel::RegisterError::ModuleDevModeOff { slug, module_id }) => {
+                return Err(dev_mode_off_hint(
+                    &dispatch_base,
+                    module_id.as_deref(),
+                    slug.as_deref(),
+                ));
             }
             Err(tunnel::RegisterError::ModuleNotYours) => {
                 return Err(anyhow!(
@@ -2138,8 +2166,12 @@ fn mint_tunnel_token(
 /// open it. When the platform carries the module slug in the error
 /// payload, deep-link straight to the Dev tab; otherwise degrade to
 /// the modules list (older platforms predate the slug field).
-fn dev_mode_off_hint(dispatch_base: &str, slug: Option<&str>) -> anyhow::Error {
-    let console = dev_console_url(dispatch_base, slug);
+fn dev_mode_off_hint(
+    dispatch_base: &str,
+    module_id: Option<&str>,
+    slug: Option<&str>,
+) -> anyhow::Error {
+    let console = dev_console_url(dispatch_base, module_id, slug);
     eprintln!();
     eprintln!(
         "{} dev mode is disabled for this module on the platform.",
@@ -2167,10 +2199,11 @@ const SLUG_AS_IS: &AsciiSet = &NON_ALPHANUMERIC
 /// Derive the dev-console web URL from the dispatch HTTP URL.
 /// localhost/127.0.0.1 → http://localhost:3001; production
 /// (`api.<host>`) → `https://apps.<host>`; anything else falls back to
-/// the canonical prod console so the message stays useful. When `slug`
-/// is provided, deep-link to /dev/module/<slug>/dev; otherwise the
+/// the canonical prod console so the message stays useful. Deep-links to
+/// /dev/module/<id>/dev when the platform sent the id (a bare name can open a
+/// personal module of the same name), else by `slug`; with neither, the
 /// modules-list landing page.
-fn dev_console_url(dispatch_base: &str, slug: Option<&str>) -> String {
+fn dev_console_url(dispatch_base: &str, module_id: Option<&str>, slug: Option<&str>) -> String {
     let parsed = url::Url::parse(dispatch_base).ok();
     let host = parsed.as_ref().and_then(|u| u.host_str());
     let base = match host {
@@ -2180,8 +2213,9 @@ fn dev_console_url(dispatch_base: &str, slug: Option<&str>) -> String {
         }
         _ => "https://apps.mirrorstack.ai".to_string(),
     };
-    match slug {
-        // The name is the server's text and this address is printed and opened.
+    let module = module_id.filter(|id| !id.is_empty()).or(slug);
+    match module {
+        // It is the server's text and this address is printed and opened.
         Some(s) if !s.is_empty() => {
             let s = utf8_percent_encode(s, SLUG_AS_IS);
             format!("{base}/dev/module/{s}/dev")
@@ -2214,8 +2248,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_console_link_opens_the_module_by_id_when_the_platform_sends_it() {
+        let url = |id, slug| dev_console_url("https://api.mirrorstack.ai", id, slug);
+        let id = "0b0e6f2a-6a53-4f0e-9a57-3f1f4a2b9c11";
+        assert_eq!(
+            url(Some(id), Some("user-core")),
+            format!("https://apps.mirrorstack.ai/dev/module/{id}/dev")
+        );
+        assert_eq!(
+            url(None, Some("user-core")),
+            "https://apps.mirrorstack.ai/dev/module/user-core/dev"
+        );
+        assert_eq!(url(Some(""), None), "https://apps.mirrorstack.ai/dev");
+    }
+
+    #[test]
     fn a_module_name_is_encoded_in_the_console_address() {
-        let url = |slug| dev_console_url("https://api.mirrorstack.ai", Some(slug));
+        let url = |slug| dev_console_url("https://api.mirrorstack.ai", None, Some(slug));
         assert_eq!(
             url("a\u{1b}[2J/\u{9b}"),
             "https://apps.mirrorstack.ai/dev/module/a%1B%5B2J%2F%C2%9B/dev"
@@ -2701,6 +2750,21 @@ var _ = mirrorstack.Config{
         assert!(run_down(tmp.path(), true).is_ok());
         std::fs::write(tmp.path().join("compose.yaml"), "services: {}\n").unwrap();
         assert!(find_compose_file(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn the_help_publishes_the_runner_port_on_this_machine_only() {
+        use clap::CommandFactory;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            dev: DevArgs,
+        }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            help.contains(r#""127.0.0.1:${MS_DEV_PORT:-9080}:8080""#),
+            "{help}"
+        );
     }
 
     #[test]
