@@ -12,82 +12,68 @@
 //! `dev::client::package_client`, reused deliberately rather than re-packed, so
 //! a consumer cannot get different bytes depending on which path produced them.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::blocking::Client;
 
 use crate::api::{self, ApiError};
-use crate::commands::dev::client::package_client;
+use crate::commands::dev::client::ClientArtifact;
 use crate::credentials::{self, Credentials};
 use crate::http;
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const CODE_CLIENT_UNCONFIGURED: &str = "version_client_unsupported";
+const CODE_CLIENT_MISSING: &str = "version_client_missing";
+const CODE_CLIENT_INVALID: &str = "version_client_invalid";
 
 /// What happened to the version's client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VersionClientOutcome {
     /// Uploaded and promoted; a consumer can install it with no tunnel.
     Shipped { revision: String, size_bytes: i64 },
+    /// The platform already holds a client for this version.
+    AlreadyThere { revision: String, same_bytes: bool },
     /// The platform has no artifact storage wired (local prod-sim).
     StorageUnconfigured,
     /// This platform build predates the version-client routes.
     EndpointsMissing,
 }
 
-/// Where the module's built client lives.
-///
-/// 🔴 THE TWO ABSENCES ARE NOT THE SAME, exactly as for the web bundle. A module
-/// with no `client/` directory declares no client and must deploy cleanly —
-/// erroring there would break every module that has none. A module that HAS a
-/// client project but nothing built is a different thing: its client would
-/// silently not ship, and a consumer pinning that version would get
-/// `not_published` forever. That one is fatal and names the directory.
-pub(crate) fn locate(dir: &Path) -> Result<Option<PathBuf>> {
-    let out = dir.join("client/dist");
-    if out.is_dir() {
-        return Ok(Some(out));
-    }
-    if !dir.join("client").is_dir() {
-        return Ok(None);
-    }
-    Err(anyhow!(
-        "no built client at {} — the module has a client project but nothing built it. A version records the client it was cut with, so deploying now would publish a version whose client can never be installed.",
-        out.display()
-    ))
-}
-
-/// Every LOCAL precondition of the client leg, run before the first API write.
-///
-/// 🔴 A deploy records an immutable version and uploads the artifact BEFORE it
-/// reaches `ship`, so a client that is missing, empty or unpackable discovered
-/// there burns the version permanently (video-core 1.0.9, 09-17). Locating and
-/// packaging the client here makes that failure happen while nothing has been
-/// recorded. `ship` packages again; the packer is deterministic, so this proves
-/// the same bytes it will upload.
-pub(crate) fn preflight(dir: &Path) -> Result<()> {
-    if let Some(output_dir) = locate(dir)? {
-        package_client(&output_dir)
-            .with_context(|| format!("package client at {}", output_dir.display()))?;
-    }
-    Ok(())
-}
-
-/// Package the built client and ship it for `version_ref`.
+/// Make sure the platform holds the client of `version_ref`: ask it first, and
+/// upload `artifact` only when it has none.
 pub(crate) fn ship(
     api_client: &Client,
     apps_base: &str,
     creds: &mut Credentials,
     module_id: &str,
     version_ref: &str,
-    output_dir: &Path,
+    artifact: &ClientArtifact,
 ) -> Result<VersionClientOutcome> {
-    // The SAME packer the dev tunnel uses. Reused rather than reimplemented so
-    // the bytes a consumer installs cannot differ by which path produced them.
-    let artifact = package_client(output_dir)
-        .with_context(|| format!("package client at {}", output_dir.display()))?;
+    let finalize = |creds: &mut Credentials| {
+        credentials::with_refresh_retry(creds, |token| {
+            api::finalize_module_version_client(
+                api_client,
+                apps_base,
+                token,
+                module_id,
+                version_ref,
+            )
+        })
+    };
+
+    // Release state does not report the client, but finalize does: it answers
+    // with the client it holds, or says nothing usable was uploaded.
+    match finalize(creds) {
+        Ok(client) => {
+            return Ok(VersionClientOutcome::AlreadyThere {
+                same_bytes: client.sha256.is_empty() || client.sha256 == artifact.sha256,
+                revision: client.revision,
+            });
+        }
+        Err(error) if nothing_uploaded(&error) => {}
+        Err(error) => return failed(error),
+    }
 
     let upload = match credentials::with_refresh_retry(creds, |token| {
         api::create_module_version_client_upload(
@@ -99,14 +85,7 @@ pub(crate) fn ship(
         )
     }) {
         Ok(upload) => upload,
-        Err(error) if storage_unconfigured(&error) => {
-            return Ok(VersionClientOutcome::StorageUnconfigured);
-        }
-        Err(error) if endpoints_missing(&error) => {
-            return Ok(VersionClientOutcome::EndpointsMissing);
-        }
-        Err(ApiError::Unauthenticated) => return Err(anyhow!("session expired")),
-        Err(error) => return Err(anyhow!("{error}")),
+        Err(error) => return failed(error),
     };
 
     // The presigned URL carries its own auth, so this PUT goes out on a client
@@ -116,7 +95,8 @@ pub(crate) fn ship(
         .put(&upload.url)
         .body(artifact.bytes.clone())
         .send()
-        .context("upload module client")?;
+        // Print the error without its address.
+        .map_err(|error| anyhow!("upload module client: {}", error.without_url()))?;
     if !response.status().is_success() {
         return Err(anyhow!(
             "uploading the module client failed with HTTP {}",
@@ -124,9 +104,7 @@ pub(crate) fn ship(
         ));
     }
 
-    match credentials::with_refresh_retry(creds, |token| {
-        api::finalize_module_version_client(api_client, apps_base, token, module_id, version_ref)
-    }) {
+    match finalize(creds) {
         Ok(client) => {
             // 🔴 THE SERVER'S DIGEST IS THE ONE THAT COUNTS, and comparing it to
             // ours is the only check that the bytes we packed are the bytes it
@@ -145,11 +123,24 @@ pub(crate) fn ship(
                 size_bytes: client.size_bytes,
             })
         }
-        Err(error) if storage_unconfigured(&error) => Ok(VersionClientOutcome::StorageUnconfigured),
-        Err(error) if endpoints_missing(&error) => Ok(VersionClientOutcome::EndpointsMissing),
-        Err(ApiError::Unauthenticated) => Err(anyhow!("session expired")),
-        Err(error) => Err(anyhow!("{error}")),
+        Err(error) => failed(error),
     }
+}
+
+fn failed(error: ApiError) -> Result<VersionClientOutcome> {
+    match error {
+        error if storage_unconfigured(&error) => Ok(VersionClientOutcome::StorageUnconfigured),
+        error if endpoints_missing(&error) => Ok(VersionClientOutcome::EndpointsMissing),
+        ApiError::Unauthenticated => Err(anyhow!("session expired")),
+        error => Err(anyhow!("publish the module client: {error}")),
+    }
+}
+
+fn nothing_uploaded(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Server { code, .. } if code == CODE_CLIENT_MISSING || code == CODE_CLIENT_INVALID
+    )
 }
 
 fn storage_unconfigured(error: &ApiError) -> bool {
@@ -167,37 +158,96 @@ fn endpoints_missing(error: &ApiError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::time::SystemTime;
 
-    #[test]
-    fn preflight_passes_when_the_module_has_no_client() {
-        let tmp = tempfile::tempdir().unwrap();
-        preflight(tmp.path()).unwrap();
+    const CLIENT: &str = "/v1/modules/m1/versions/1.0.0/client";
+
+    fn creds() -> Credentials {
+        Credentials {
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: SystemTime::now() + Duration::from_secs(3600),
+        }
+    }
+
+    fn artifact() -> ClientArtifact {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.js"), "export {}").unwrap();
+        std::fs::write(dir.path().join("index.d.ts"), "export {}").unwrap();
+        crate::commands::dev::client::package_client(dir.path()).unwrap()
+    }
+
+    fn held(sha256: &str) -> String {
+        serde_json::json!({
+            "version_id": "v1", "module_id": "m1", "revision": format!("sha256:{sha256}"),
+            "sha256": sha256, "size_bytes": 7
+        })
+        .to_string()
+    }
+
+    fn run(server: &mockito::Server, artifact: &ClientArtifact) -> Result<VersionClientOutcome> {
+        let client = http::client(Duration::from_secs(5)).unwrap();
+        ship(
+            &client,
+            &server.url(),
+            &mut creds(),
+            "m1",
+            "1.0.0",
+            artifact,
+        )
     }
 
     #[test]
-    fn preflight_refuses_a_client_project_with_nothing_built() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("client/src")).unwrap();
-        let err = preflight(tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("no built client"), "{err}");
+    fn a_client_the_platform_holds_is_not_uploaded_again() {
+        let artifact = artifact();
+        let mut server = mockito::Server::new();
+        let finalize = server
+            .mock("POST", format!("{CLIENT}/finalize").as_str())
+            .with_body(held(&artifact.sha256))
+            .create();
+        let mint = server.mock("POST", CLIENT).expect(0).create();
+
+        let outcome = run(&server, &artifact).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                VersionClientOutcome::AlreadyThere {
+                    same_bytes: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        finalize.assert();
+        mint.assert();
     }
 
     #[test]
-    fn preflight_refuses_an_unpackable_client_dist() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("client/dist")).unwrap();
-        fs::write(tmp.path().join("client/dist/index.js"), "export {}").unwrap();
-        // index.d.ts missing: package_client refuses, and so must preflight.
-        assert!(preflight(tmp.path()).is_err());
-    }
+    fn a_missing_client_is_uploaded_and_a_failed_upload_is_an_error() {
+        let artifact = artifact();
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", format!("{CLIENT}/finalize").as_str())
+            .with_status(409)
+            .with_body(r#"{"error":{"code":"version_client_missing","message":"mint first"}}"#)
+            .create();
+        let mint = server
+            .mock("POST", CLIENT)
+            .with_body(
+                serde_json::json!({
+                    "url": format!("{}/put", server.url()),
+                    "expires_at": "2099-01-01T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .create();
+        let put = server.mock("PUT", "/put").with_status(500).create();
 
-    #[test]
-    fn preflight_accepts_a_complete_client_dist() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("client/dist")).unwrap();
-        fs::write(tmp.path().join("client/dist/index.js"), "export {}").unwrap();
-        fs::write(tmp.path().join("client/dist/index.d.ts"), "export {}").unwrap();
-        preflight(tmp.path()).unwrap();
+        let error = run(&server, &artifact).unwrap_err().to_string();
+
+        assert!(error.contains("HTTP 500"), "{error}");
+        mint.assert();
+        put.assert();
     }
 }
