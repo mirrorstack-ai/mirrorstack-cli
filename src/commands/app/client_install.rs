@@ -21,6 +21,7 @@ use crate::api::{self, ApiError, AppModuleClient};
 use crate::commands::{
     DEFAULT_APPS_API_BASE, ENV_APPS_API_URL, ok_mark, resolve_base, session_expired, warn_prefix,
 };
+use crate::http::printable;
 use crate::{credentials, http};
 
 use super::deploy_auth::{self, DeployAuth, SelectedDeployAuth};
@@ -143,7 +144,7 @@ pub(super) fn run(args: InstallArgs) -> Result<()> {
     eprintln!(
         "{} watching {} for new client revisions every {}s — ctrl-c to stop",
         ok_mark(),
-        style(&app_slug).cyan(),
+        style(printable(&app_slug)).cyan(),
         interval.as_secs()
     );
     loop {
@@ -166,8 +167,9 @@ pub(super) fn run(args: InstallArgs) -> Result<()> {
             Err(error) if is_fatal_watch_error(&error) => return Err(error),
             Err(error) => {
                 eprintln!(
-                    "{} {error}; retrying in {}s",
+                    "{} {}; retrying in {}s",
                     warn_prefix(),
+                    printable(&error.to_string()),
                     interval.as_secs()
                 );
             }
@@ -399,7 +401,7 @@ fn install_pass(
             eprintln!(
                 "{} [{}] has no owner on the platform, so it has no import name; skipped",
                 warn_prefix(),
-                style(&module.slug).cyan()
+                style(printable(&module.slug)).cyan()
             );
             continue;
         }
@@ -420,9 +422,11 @@ fn install_pass(
                     ApiError::Unauthenticated => return Err(session_expired()),
                     ApiError::Server { code, message, .. } => {
                         eprintln!(
-                            "{} [{}] {code}: {message}",
+                            "{} [{}] {}: {}",
                             warn_prefix(),
-                            style(&module.slug).cyan()
+                            style(printable(&module.slug)).cyan(),
+                            printable(&code),
+                            printable(&message)
                         );
                         continue;
                     }
@@ -441,7 +445,7 @@ fn install_pass(
             eprintln!(
                 "{} [{}] published a new revision mid-install; picking it up next pass",
                 warn_prefix(),
-                style(&module.slug).cyan()
+                style(printable(&module.slug)).cyan()
             );
             continue;
         }
@@ -470,9 +474,9 @@ fn install_pass(
             "{} {}/{}/{} · {}",
             ok_mark(),
             style(PLATFORM_SCOPE).dim(),
-            style(&module.owner_username).dim(),
-            style(&module.slug).cyan(),
-            style(short_revision(&descriptor.revision)).dim()
+            style(printable(&module.owner_username)).dim(),
+            style(printable(&module.slug)).cyan(),
+            style(printable(&short_revision(&descriptor.revision))).dim()
         );
     }
 
@@ -713,7 +717,7 @@ fn report_skip(module: &AppModuleClient) {
     let reason = module.reason.as_deref().unwrap_or("unavailable");
     let pinned = format!(
         "installed from published version {}, which carries no client yet",
-        module.installed_version
+        printable(&module.installed_version)
     );
     let explanation = match reason {
         "not_dev_mode" => pinned.as_str(),
@@ -725,7 +729,7 @@ fn report_skip(module: &AppModuleClient) {
     eprintln!(
         "{} [{}] {explanation}",
         warn_prefix(),
-        style(&module.slug).cyan()
+        style(printable(&module.slug)).cyan()
     );
 }
 

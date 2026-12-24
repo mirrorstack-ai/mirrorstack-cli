@@ -36,6 +36,7 @@ use crate::api::{self, ApiError, CreateAppDeployInput, DeployFile};
 use crate::commands::{DEFAULT_APPS_API_BASE, ENV_APPS_API_URL, ok_mark, resolve_base};
 use crate::credentials::load_or_login_hint;
 use crate::http;
+use crate::http::printable;
 
 use super::deploy_auth::{self, DeployAuth, SelectedDeployAuth};
 use super::ssr;
@@ -217,8 +218,8 @@ struct DeployTarget {
 }
 
 impl DeployTarget {
-    fn label<'a>(&'a self, app_ref: &'a str) -> &'a str {
-        self.slug.as_deref().unwrap_or(app_ref)
+    fn label(&self, app_ref: &str) -> String {
+        printable(self.slug.as_deref().unwrap_or(app_ref))
     }
 }
 
@@ -612,7 +613,7 @@ fn finish_deploy(
                 .cyan()
                 .bold()
         );
-        eprintln!("  {} {}", style("deploy:").dim(), deploy_id);
+        eprintln!("  {} {}", style("deploy:").dim(), printable(deploy_id));
         eprintln!(
             "  {} activate it from the app's deployment settings, or re-run without --no-activate",
             style("next:").dim()
@@ -634,12 +635,12 @@ fn finish_deploy(
             .cyan()
             .bold()
     );
-    eprintln!("  {} {}", style("deploy:").dim(), deploy_id);
+    eprintln!("  {} {}", style("deploy:").dim(), printable(deploy_id));
     if let Some(slug) = &app.slug {
         eprintln!(
             "  {} {}",
             style("url:").dim(),
-            style(format!("https://{slug}.mirrorstack.app"))
+            style(format!("https://{}.mirrorstack.app", printable(slug)))
                 .cyan()
                 .bold()
         );

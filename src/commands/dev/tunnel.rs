@@ -40,6 +40,7 @@ use url::Url;
 use uuid_lite::uuid_v4_string;
 
 use super::super::warn_prefix;
+use crate::http::printable;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
@@ -730,7 +731,7 @@ async fn tunnel_loop(
                     eprintln!(
                         "{} tunnel: relay reply send failed for {} ({e}); dropping this reply, keeping tunnel open",
                         warn_prefix(),
-                        reply.corr_id
+                        printable(&reply.corr_id)
                     );
                 }
             }
@@ -812,8 +813,9 @@ fn spawn_rpc_relay_if_req(
         Ok(f) => f,
         Err(e) => {
             eprintln!(
-                "{} tunnel: malformed inbound frame ({e}); ignoring",
-                warn_prefix()
+                "{} tunnel: malformed inbound frame ({}); ignoring",
+                warn_prefix(),
+                printable(&e.to_string())
             );
             return None;
         }
@@ -836,8 +838,9 @@ fn spawn_rpc_relay_if_req(
         Ok(r) => r,
         Err(e) => {
             eprintln!(
-                "{} tunnel: rpc.req malformed payload ({e}); ignoring",
-                warn_prefix()
+                "{} tunnel: rpc.req malformed payload ({}); ignoring",
+                warn_prefix(),
+                printable(&e.to_string())
             );
             return Some(FrameType::RpcReq);
         }

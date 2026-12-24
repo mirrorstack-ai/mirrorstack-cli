@@ -5,6 +5,7 @@ use clap::Args;
 use console::style;
 
 use crate::commands::{ok_mark, warn_prefix};
+use crate::http::{printable, printable_json};
 
 pub(crate) mod index;
 pub(crate) mod resolve;
@@ -55,7 +56,12 @@ pub(crate) fn run(args: CapabilitiesArgs) -> Result<()> {
             // authorizes against — validating against local Go source instead
             // would be theatre. So with nothing running there is no answer.
             for module in &u {
-                eprintln!("{} {}: {}", warn_prefix(), module.slug, module.reason);
+                eprintln!(
+                    "{} {}: {}",
+                    warn_prefix(),
+                    printable(&module.slug),
+                    printable(&module.reason)
+                );
             }
             return Err(anyhow!(
                 "no module manifest could be read — run `mirrorstack dev --tunnel` in this workspace so co-located modules serve their manifests"
@@ -76,7 +82,7 @@ pub(crate) fn run(args: CapabilitiesArgs) -> Result<()> {
         report = index::filter_host(report, host);
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", printable_json(&report)?);
     } else {
         print_human(&source, &report);
     }
@@ -102,8 +108,8 @@ fn print_human(source: &str, report: &Report) {
     for module in &report.resolved {
         eprintln!(
             "\n  {}@{} {}",
-            style(&module.module).cyan().bold(),
-            module.version,
+            style(printable(&module.module)).cyan().bold(),
+            printable(&module.version),
             style(format!("[tier {}]", module.tier)).dim()
         );
         let keys: Vec<_> = module.provides.iter().map(|s| s.key.as_str()).collect();
@@ -114,20 +120,24 @@ fn print_human(source: &str, report: &Report) {
             ("emits", module.events.emits.join(", ")),
         ] {
             if !values.is_empty() {
-                eprintln!("    {:<12}{values}", style(label).dim());
+                eprintln!("    {:<12}{}", style(label).dim(), printable(&values));
             }
         }
     }
 
     eprintln!("\n{}", style("Slots").bold());
     for slot in &report.slots {
-        let where_from = style(format!("[{} tier {}]", slot.host_version, slot.tier)).dim();
+        let where_from = style(printable(&format!(
+            "[{} tier {}]",
+            slot.host_version, slot.tier
+        )))
+        .dim();
         if slot.filled_by.is_empty() {
             eprintln!(
                 "  {} {}/{} {where_from} {}",
                 style("○").yellow(),
-                slot.host,
-                style(&slot.key).yellow(),
+                printable(&slot.host),
+                style(printable(&slot.key)).yellow(),
                 style("unfilled").yellow()
             );
         } else {
@@ -138,10 +148,11 @@ fn print_human(source: &str, report: &Report) {
                 .collect::<Vec<_>>()
                 .join(", ");
             eprintln!(
-                "  {} {}/{} {where_from} filled by {filled}",
+                "  {} {}/{} {where_from} filled by {}",
                 ok_mark(),
-                slot.host,
-                slot.key
+                printable(&slot.host),
+                printable(&slot.key),
+                printable(&filled)
             );
         }
     }
@@ -156,9 +167,9 @@ fn print_human(source: &str, report: &Report) {
             };
             eprintln!(
                 "  {prefix} {} {} {}",
-                style(&d.code).bold(),
-                style(&d.module).cyan(),
-                d.detail
+                style(d.code).bold(),
+                style(printable(&d.module)).cyan(),
+                printable(&d.detail)
             );
         }
     }
