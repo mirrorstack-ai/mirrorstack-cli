@@ -34,6 +34,7 @@ use crate::commands::dev::module_meta;
 use crate::commands::{
     DEFAULT_APPS_API_BASE, ENV_APPS_API_URL, ok_mark, resolve_base, session_expired,
 };
+use crate::http::printable;
 use crate::{credentials, http};
 
 use super::rename::workspace_root;
@@ -127,22 +128,26 @@ pub(crate) fn run(args: RedeployArgs) -> Result<()> {
         style(&slug).bold(),
         args.version
     );
-    println!("  invoke target : {}", deployed.invoke_target);
+    println!("  invoke target : {}", printable(&deployed.invoke_target));
     println!(
         "  lambda version: {}",
         deployed
             .lambda_version
             .as_deref()
-            .unwrap_or("(none reported)")
+            .map_or_else(|| "(none reported)".into(), printable)
     );
     println!(
         "  code sha256   : {}",
         deployed
             .lambda_code_sha256
             .as_deref()
-            .unwrap_or("(none reported)")
+            .map_or_else(|| "(none reported)".into(), printable)
     );
-    println!("  status / mode : {} / {}", deployed.status, deployed.mode);
+    println!(
+        "  status / mode : {} / {}",
+        printable(&deployed.status),
+        printable(&deployed.mode)
+    );
     Ok(())
 }
 

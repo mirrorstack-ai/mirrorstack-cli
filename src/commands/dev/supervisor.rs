@@ -66,6 +66,7 @@ use reqwest::blocking::Client;
 use super::release_session::ReleaseSessionStore;
 use super::tunnel;
 use super::{ok_mark, warn_prefix};
+use crate::http::printable;
 use crate::{api, credentials, http};
 
 /// Consecutive failed reconnect attempts before the module says, loudly, that
@@ -381,9 +382,10 @@ fn supervise(
         }
 
         eprintln!(
-            "{} [{}] tunnel lost ({why}) — the module is unreachable from the platform until it reconnects",
+            "{} [{}] tunnel lost ({}) — the module is unreachable from the platform until it reconnects",
             warn_prefix(),
-            style(&target.slug).cyan()
+            style(&target.slug).cyan(),
+            printable(&why)
         );
 
         match reconnect(&sup, &target, &ctx, &runtime) {
@@ -478,7 +480,7 @@ fn reconnect(
         "{} [{}] tunnel reconnected (session {})",
         ok_mark(),
         style(&target.slug).cyan(),
-        style(&session_id).dim()
+        style(printable(&session_id)).dim()
     );
     Some(exit)
 }
@@ -513,7 +515,7 @@ fn retry_until_session(
                     "{} [{}] tunnel reconnect attempt {n} failed: {}",
                     warn_prefix(),
                     style(&target.slug).cyan(),
-                    outcome.message()
+                    printable(outcome.message())
                 );
                 if outcome.is_terminal() {
                     mark_dead(sup, target, outcome.message());
@@ -603,9 +605,10 @@ fn mark_dead(sup: &Supervisor, target: &TunnelTarget, reason: &str) {
     sup.dead.store(true, Ordering::SeqCst);
     eprintln!();
     eprintln!(
-        "{} [{}] TUNNEL PERMANENTLY OFFLINE — {reason}",
+        "{} [{}] TUNNEL PERMANENTLY OFFLINE — {}",
         warn_prefix(),
-        style(&target.slug).cyan().bold()
+        style(&target.slug).cyan().bold(),
+        printable(reason)
     );
     eprintln!("  Calls routed to this module now fail with 503 tunnel_offline, and ms.Emit fails");
     eprintln!("  with 403 unknown_sender, so its events reach no subscriber.");

@@ -20,6 +20,7 @@ use crate::api::{self, ApiError, AppInstall, PublishedVersion, UpdateInstallInpu
 use crate::commands::dev::module_meta;
 use crate::credentials;
 use crate::http;
+use crate::http::printable;
 
 use super::with_spinner;
 use crate::commands::{
@@ -123,9 +124,9 @@ pub(super) fn run(args: MoveArgs) -> Result<()> {
         eprintln!(
             "{} {} is already at {} in {} — nothing to move.",
             ok_mark(),
-            style(&install.slug).cyan().bold(),
-            style(&target).bold(),
-            style(&app.slug).cyan()
+            style(printable(&install.slug)).cyan().bold(),
+            style(printable(&target)).bold(),
+            style(printable(&app.slug)).cyan()
         );
         return Ok(());
     }
@@ -146,28 +147,32 @@ pub(super) fn run(args: MoveArgs) -> Result<()> {
 
     if !args.yes {
         eprintln!();
-        eprintln!("  {}    {}", style("App:").dim(), style(&app.slug).bold());
+        eprintln!(
+            "  {}    {}",
+            style("App:").dim(),
+            style(printable(&app.slug)).bold()
+        );
         eprintln!(
             "  {} {}",
             style("Module:").dim(),
-            style(&install.slug).cyan().bold()
+            style(printable(&install.slug)).cyan().bold()
         );
         eprintln!(
             "  {}   {} → {}",
             style("Move:").dim(),
-            style(&install.installed_version).dim(),
-            style(&target).bold()
+            style(printable(&install.installed_version)).dim(),
+            style(printable(&target)).bold()
         );
         if backwards {
             eprintln!(
                 "{} this is a DOWNGRADE. Moving {} → {} reverts the module's app-scope migrations; whatever they created is dropped, and the rows in it are destroyed with no undo.",
                 warn_prefix(),
-                install.installed_version,
-                target
+                printable(&install.installed_version),
+                printable(&target)
             );
         }
         let confirmed = Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(format!("Move {} to {target}?", install.slug))
+            .with_prompt(printable(&format!("Move {} to {target}?", install.slug)))
             .default(!backwards)
             .interact()?;
         if !confirmed {
@@ -197,11 +202,11 @@ pub(super) fn run(args: MoveArgs) -> Result<()> {
             eprintln!(
                 "{} moved {} {} → {}",
                 ok_mark(),
-                style(&install.slug).cyan().bold(),
-                style(&install.installed_version).dim(),
-                style(&updated.installed_version).bold()
+                style(printable(&install.slug)).cyan().bold(),
+                style(printable(&install.installed_version)).dim(),
+                style(printable(&updated.installed_version)).bold()
             );
-            eprintln!("  {} {}", style("app:").dim(), app.slug);
+            eprintln!("  {} {}", style("app:").dim(), printable(&app.slug));
             Ok(())
         }
         Ok(UpdateOutcome::Held(blockers)) => Err(held_error(&install.slug, &target, &blockers)),
@@ -307,10 +312,10 @@ fn choose_version(published: &[PublishedVersion], installed: &str) -> Result<Str
 }
 
 fn version_label(v: &PublishedVersion, installed: &str) -> String {
-    let mut label = v.version.clone();
+    let mut label = printable(&v.version);
     // RFC3339 from the platform; the date alone is what an operator scans.
     if let Some(date) = v.published_at.get(..10) {
-        label.push_str(&format!("  ({date})"));
+        label.push_str(&format!("  ({})", printable(date)));
     }
     if v.version == installed {
         label.push_str("  ← installed");

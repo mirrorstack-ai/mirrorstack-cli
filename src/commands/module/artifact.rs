@@ -543,7 +543,7 @@ mod tests {
             zip::ZipArchive::new(File::open(zip_path).expect("open zip")).expect("valid zip");
         assert_eq!(archive.len(), 1);
         let mut entry = archive.by_index(0).expect("bootstrap entry");
-        assert_eq!(entry.name(), "bootstrap");
+        assert_eq!(entry.name().expect("entry name"), "bootstrap");
         assert_eq!(entry.unix_mode().map(|mode| mode & 0o777), Some(0o755));
         let mut contents = Vec::new();
         entry.read_to_end(&mut contents).expect("read entry");
@@ -820,7 +820,8 @@ mod tests {
         );
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("uploaded zip");
         assert_eq!(archive.len(), 1);
-        assert_eq!(archive.by_index(0).expect("entry").name(), "bootstrap");
+        let entry = archive.by_index(0).expect("entry");
+        assert_eq!(entry.name().expect("entry name"), "bootstrap");
     }
 
     #[test]

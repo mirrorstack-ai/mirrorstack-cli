@@ -12,6 +12,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::api::{self, ApiError, CreateAppInput};
 use crate::credentials;
 use crate::http;
+use crate::http::printable;
 
 use super::{
     DEFAULT_API_BASE, DEFAULT_APPS_API_BASE, DEFAULT_WEB_BASE, ENV_API_URL, ENV_APPS_API_URL,
@@ -117,6 +118,7 @@ fn create(args: CreateArgs) -> Result<()> {
             "no username set. Visit {web_base}/me to claim one first."
         ));
     };
+    let username = &printable(username);
 
     let name = if let Some(n) = args
         .name
@@ -195,7 +197,7 @@ fn create(args: CreateArgs) -> Result<()> {
                 ok_mark(),
                 style(format!("@{username}/{slug}")).cyan().bold()
             );
-            eprintln!("  {} {}", style("id:").dim(), app.id);
+            eprintln!("  {} {}", style("id:").dim(), printable(&app.id));
             Ok(())
         }
         Err(ApiError::Server { code, message, .. }) => Err(anyhow!("{code}: {message}")),
