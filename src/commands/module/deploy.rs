@@ -5,7 +5,7 @@
 //! implementation.
 
 use super::*;
-use crate::http::printable;
+use crate::http::{printable, printable_start};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
@@ -570,7 +570,7 @@ impl ApiReleaseOperations<'_> {
                 eprintln!(
                     "{} uploaded web bundle ({size_bytes} bytes, sha256 {}) -> {}",
                     ok_mark(),
-                    style(printable(&sha256[..sha256.len().min(12)])).dim(),
+                    style(printable_start(&sha256, 12)).dim(),
                     style(printable(&url)).dim()
                 );
             }

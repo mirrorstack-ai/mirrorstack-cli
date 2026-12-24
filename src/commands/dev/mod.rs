@@ -137,7 +137,8 @@ pub struct DevArgs {
     /// Pick a free host port for the runner instead of failing when 9080 is
     /// taken, and register the tunnel's local_url with that port. The chosen
     /// port reaches compose as `MS_DEV_PORT` (publish it as
-    /// `"${MS_DEV_PORT:-9080}:8080"`). Cannot be combined with --local-url.
+    /// `"127.0.0.1:${MS_DEV_PORT:-9080}:8080"`, for this machine only).
+    /// Cannot be combined with --local-url.
     #[arg(long, conflicts_with = "local_url")]
     auto_port: bool,
     /// Run all registered modules directly (used inside Docker runner).
@@ -824,36 +825,39 @@ fn run_outer(root: &Path, args: &DevArgs) -> Result<()> {
         return Err(error);
     }
 
-    let tunnels = dead_tunnels_verdict(&dead_slugs, tunnel_count);
-
-    if !compose_status.success() {
-        // Compose's failure is the error returned; the dead tunnels are still said.
-        if let Err(error) = tunnels {
-            eprintln!("{} {error}", warn_prefix());
-        }
-        return Err(anyhow!(
+    let compose = if compose_status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
             "docker compose exited with status {}",
             compose_status
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".into())
-        ));
-    }
-
-    tunnels
+        ))
+    };
+    session_result(compose, &dead_slugs, tunnel_count)
 }
 
-/// A session that lost a tunnel did not do what was asked, however clean
-/// compose's own exit was: exit non-zero so scripts and CI see it.
-fn dead_tunnels_verdict(dead_slugs: &[String], tunnel_count: usize) -> Result<()> {
+/// What the session ends with. One that lost a tunnel did not do what was
+/// asked, however clean compose's own exit was: exit non-zero so scripts and CI
+/// see it. A compose failure stays the error; the lost tunnels are still said.
+fn session_result(compose: Result<()>, dead_slugs: &[String], tunnel_count: usize) -> Result<()> {
     if dead_slugs.is_empty() {
-        return Ok(());
+        return compose;
     }
-    Err(anyhow!(
+    let lost = anyhow!(
         "dev: {} of {tunnel_count} tunnel(s) went permanently offline this session: {}. Routed calls to them returned 503 tunnel_offline and their ms.Emit returned 403 unknown_sender. Re-run `mirrorstack dev --tunnel`.",
         dead_slugs.len(),
         dead_slugs.join(", ")
-    ))
+    );
+    match compose {
+        Ok(()) => Err(lost),
+        Err(error) => {
+            eprintln!("{} {lost}", warn_prefix());
+            Err(error)
+        }
+    }
 }
 
 /// Build the `--share` watcher's target list from the ready modules: one
@@ -2746,6 +2750,21 @@ var _ = mirrorstack.Config{
         assert!(run_down(tmp.path(), true).is_ok());
         std::fs::write(tmp.path().join("compose.yaml"), "services: {}\n").unwrap();
         assert!(find_compose_file(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn the_help_publishes_the_runner_port_on_this_machine_only() {
+        use clap::CommandFactory;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            dev: DevArgs,
+        }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            help.contains(r#""127.0.0.1:${MS_DEV_PORT:-9080}:8080""#),
+            "{help}"
+        );
     }
 
     #[test]

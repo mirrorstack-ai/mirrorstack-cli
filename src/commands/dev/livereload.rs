@@ -14,6 +14,7 @@
 //! carried by the esbuild stream, so they reach the browser the same way the
 //! module's own beat always did — the hub adds no new network path.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,12 +25,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::commands::warn_prefix;
+use crate::http::printable_start;
+
 const RETRY: Duration = Duration::from_secs(1);
 /// Keeps idle connections observable: a dead browser socket fails the next
 /// write, which is how its subscriber is dropped.
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
 type Subscribers = Arc<Mutex<Vec<Sender<String>>>>;
+
+/// Page addresses already refused and said, so each is said once.
+type Refused = Mutex<HashSet<String>>;
+/// Bounds that set and the lines it prints.
+const REFUSED_MAX: usize = 16;
 
 /// Bind the hub on `port` (0 = ephemeral, tests) and follow each
 /// `(slug, module_lr_port)` upstream. Returns the bound address.
@@ -50,12 +59,14 @@ pub(super) fn spawn(
         thread::spawn(move || follow(&slug, lr_port, &subs, &stop));
     }
     let accept_subs = subs.clone();
+    let refused = Arc::new(Refused::default());
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            let subs = accept_subs.clone();
+            let (subs, refused) = (accept_subs.clone(), refused.clone());
             thread::spawn(move || {
-                let _ = serve_client(stream, &subs);
+                let say = |line: &str| eprintln!("{} {line}", warn_prefix());
+                let _ = serve_client(stream, &subs, &refused, &say);
             });
         }
     });
@@ -95,17 +106,31 @@ fn follow(slug: &str, lr_port: u16, subs: &Subscribers, stop: &AtomicBool) {
     }
 }
 
-/// The web consoles that may read the stream: ours, and one that runs on the
-/// developer's own machine.
+/// The web consoles that may read the stream: ours (`apps.mirrorstack.ai`, or
+/// `apps.<name>.mirrorstack.ai` for an organization or a stage), and one that
+/// runs on the developer's own machine.
 fn console_origin(origin: &str) -> bool {
-    matches!(
-        origin,
-        "https://apps.mirrorstack.ai" | "https://apps.alpha.mirrorstack.ai"
-    ) || url::Url::parse(origin)
-        .is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    let named = origin
+        .strip_prefix("https://apps.")
+        .and_then(|rest| rest.strip_suffix(".mirrorstack.ai"))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    named
+        || origin == "https://apps.mirrorstack.ai"
+        || url::Url::parse(origin)
+            .is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
 }
 
-fn serve_client(mut client: TcpStream, subs: &Subscribers) -> std::io::Result<()> {
+fn serve_client(
+    mut client: TcpStream,
+    subs: &Subscribers,
+    refused: &Refused,
+    say: &dyn Fn(&str),
+) -> std::io::Result<()> {
     // Drain the request head; the path is irrelevant (the console opens `/`).
     let mut reader = BufReader::new(client.try_clone()?);
     let mut origin = None;
@@ -124,6 +149,17 @@ fn serve_client(mut client: TcpStream, subs: &Subscribers) -> std::io::Result<()
     // means no web page is asking (curl), so there is nothing to allow.
     let allow = match origin {
         Some(o) if !console_origin(&o) => {
+            // The page does not say why it stopped reloading, so the tool does.
+            let first = {
+                let mut seen = refused.lock().unwrap();
+                seen.len() < REFUSED_MAX && seen.insert(o.clone())
+            };
+            if first {
+                say(&format!(
+                    "livereload: refused a page from {}; it will not reload by itself after a rebuild",
+                    printable_start(&o, 100)
+                ));
+            }
             return client.write_all(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
@@ -255,10 +291,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_page_is_named_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (subs, refused) = (Subscribers::default(), Refused::default());
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_string());
+        for _ in 0..2 {
+            let mut c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\nOrigin: https://apps.studio.example\r\n\r\n")
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            serve_client(stream, &subs, &refused, &say).unwrap();
+        }
+        let said = said.into_inner();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("https://apps.studio.example"), "{said:?}");
+    }
+
+    #[test]
     fn only_our_console_and_a_local_one_may_read() {
         for ours in [
             "https://apps.mirrorstack.ai",
             "https://apps.alpha.mirrorstack.ai",
+            "https://apps.studio-tw.mirrorstack.ai",
             "http://localhost:3001",
             "http://127.0.0.1:3000",
             "http://[::1]:3001",
@@ -269,6 +324,12 @@ mod tests {
             "https://evil.example",
             "https://apps.mirrorstack.ai.evil.example",
             "http://apps.mirrorstack.ai",
+            "http://apps.studio-tw.mirrorstack.ai",
+            "https://apps..mirrorstack.ai",
+            "https://apps.a.b.mirrorstack.ai",
+            "https://apps.a.mirrorstack.ai.evil.example",
+            "https://apps.a.mirrorstack.ai:444",
+            "https://apps.evil.example",
             "http://localhost.evil.example",
             "null",
         ] {

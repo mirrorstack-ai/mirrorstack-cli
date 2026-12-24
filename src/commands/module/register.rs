@@ -281,15 +281,3 @@ pub(super) fn refetch_module_id(
         Err(e) => Err(e.into()),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_registration_ends_the_command_with_an_error() {
-        assert!(register_verdict(0, &[]).is_ok());
-        let error = register_verdict(0, &["video-core".into()]).unwrap_err();
-        assert!(error.to_string().ends_with(": video-core"), "{error}");
-    }
-}

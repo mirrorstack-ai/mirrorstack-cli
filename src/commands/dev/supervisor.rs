@@ -1721,11 +1721,14 @@ mod tests {
             finished: Arc::new(AtomicUsize::new(0)),
             runtime: Arc::new(tokio::runtime::Runtime::new().expect("runtime")),
         };
-        assert!(super::super::dead_tunnels_verdict(&set.dead_slugs(), set.len()).is_ok());
+        let end = |compose| super::super::session_result(compose, &set.dead_slugs(), set.len());
+        assert!(end(Ok(())).is_ok());
 
         set.supervisors[1].dead.store(true, Ordering::SeqCst);
-        let error = super::super::dead_tunnels_verdict(&set.dead_slugs(), set.len())
-            .expect_err("a lost tunnel is not a success");
+        // Compose's own failure stays the error.
+        let error = end(Err(anyhow::anyhow!("compose failed"))).expect_err("still a failure");
+        assert_eq!(error.to_string(), "compose failed");
+        let error = end(Ok(())).expect_err("a lost tunnel is not a success");
         assert!(
             error.to_string().contains("1 of 2") && error.to_string().contains("video-core"),
             "{error}"

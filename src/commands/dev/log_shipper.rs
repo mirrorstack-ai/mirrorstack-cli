@@ -112,8 +112,13 @@ fn now_hms() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or_default()
-        % 86_400;
+        .unwrap_or_default();
+    hms((secs % 86_400) as i64)
+}
+
+/// Seconds as a clock of one day; a value outside the day wraps around.
+fn hms(secs: i64) -> String {
+    let secs = secs.rem_euclid(86_400);
     format!(
         "{:02}:{:02}:{:02}",
         secs / 3600,
@@ -135,13 +140,31 @@ fn normalize_level(s: &str) -> String {
     .to_string()
 }
 
-/// short_time pulls HH:MM:SS out of an RFC3339/slog time string, best-effort.
-/// "2026-06-30T12:48:21.123Z" → "12:48:21"; a non-RFC3339 value passes through.
+/// short_time pulls HH:MM:SS in UTC out of an RFC3339/slog time string,
+/// best-effort, so these lines and the ones stamped here share one clock.
+/// "2026-06-30T12:48:21.123Z" → "12:48:21", "…T12:48:21+08:00" → "04:48:21"; a
+/// non-RFC3339 value passes through.
 fn short_time(t: &str) -> String {
     match t.split_once('T') {
-        Some((_, rest)) => rest.chars().take(8).collect(),
+        Some((_, rest)) => utc_clock(rest).unwrap_or_else(|| rest.chars().take(8).collect()),
         None => t.to_string(),
     }
+}
+
+/// The UTC clock of "HH:MM:SS[.f]±HH:MM"; None when the string has no offset.
+fn utc_clock(rest: &str) -> Option<String> {
+    let num = |s: &str| s.parse::<u8>().ok().map(i64::from);
+    let at = rest.find(['+', '-'])?;
+    let (hours, minutes) = rest[at + 1..].split_once(':')?;
+    let offset = num(hours)? * 3600 + num(minutes)? * 60;
+    let offset = if rest[at..].starts_with('-') {
+        -offset
+    } else {
+        offset
+    };
+    let mut clock = rest.get(..8)?.split(':').map(num);
+    let local = clock.next()?? * 3600 + clock.next()?? * 60 + clock.next()??;
+    Some(hms(local - offset))
 }
 
 /// spawn starts a per-module shipper thread that batches entries from the
@@ -252,6 +275,22 @@ mod tests {
         // a JSON line with no time of its own is stamped too
         let e = parse_line(r#"{"level":"info","msg":"x"}"#, false);
         assert_eq!(e.ts.len(), 8);
+    }
+
+    #[test]
+    fn a_time_with_an_offset_is_shown_in_utc() {
+        for (time, utc) in [
+            ("2026-12-24T17:33:00.1+08:00", "09:33:00"),
+            ("2026-12-24T01:38:00+08:00", "17:38:00"),
+            ("2026-12-24T23:10:05.123456789-05:30", "04:40:05"),
+            ("2026-12-24T12:48:21.123Z", "12:48:21"),
+        ] {
+            let e = parse_line(
+                &format!(r#"{{"level":"info","time":"{time}","msg":"x"}}"#),
+                false,
+            );
+            assert_eq!(e.ts, utc, "{time}");
+        }
     }
 
     #[test]
