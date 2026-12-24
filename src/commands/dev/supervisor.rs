@@ -1057,8 +1057,11 @@ mod tests {
     #[test]
     fn policy_rejections_are_terminal_transport_is_not() {
         assert!(
-            classify_register_error(&tunnel::RegisterError::ModuleDevModeOff { slug: None })
-                .is_terminal()
+            classify_register_error(&tunnel::RegisterError::ModuleDevModeOff {
+                slug: None,
+                module_id: None,
+            })
+            .is_terminal()
         );
         assert!(classify_register_error(&tunnel::RegisterError::ModuleNotYours).is_terminal());
         assert!(
@@ -1706,5 +1709,26 @@ mod tests {
         assert!(out.is_none());
         assert_eq!(calls, 1);
         assert!(sup.dead.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn one_dead_tunnel_of_two_ends_the_session_with_an_error() {
+        let set = SupervisorSet {
+            supervisors: vec![
+                Arc::new(supervisor("oauth-core", None)),
+                Arc::new(supervisor("video-core", None)),
+            ],
+            finished: Arc::new(AtomicUsize::new(0)),
+            runtime: Arc::new(tokio::runtime::Runtime::new().expect("runtime")),
+        };
+        assert!(super::super::dead_tunnels_verdict(&set.dead_slugs(), set.len()).is_ok());
+
+        set.supervisors[1].dead.store(true, Ordering::SeqCst);
+        let error = super::super::dead_tunnels_verdict(&set.dead_slugs(), set.len())
+            .expect_err("a lost tunnel is not a success");
+        assert!(
+            error.to_string().contains("1 of 2") && error.to_string().contains("video-core"),
+            "{error}"
+        );
     }
 }

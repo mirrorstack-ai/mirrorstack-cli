@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 
@@ -19,10 +19,10 @@ use anyhow::{Context, Result};
 
 const MAX_HEAD: usize = 64 * 1024;
 
-/// Bind the proxy and serve on a background thread. Returns the bound port
+/// Bind the proxy and serve on a background thread. Returns the bound address
 /// (`port` 0 picks an ephemeral one, used by tests).
-pub(super) fn spawn(port: u16, routes: HashMap<String, u16>) -> Result<u16> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
+pub(super) fn spawn(port: u16, routes: HashMap<String, u16>) -> Result<SocketAddr> {
+    let listener = TcpListener::bind((super::listen_ip(super::in_container()), port))
         .with_context(|| format!("dev: bind dev-proxy on :{port}"))?;
     let bound = listener.local_addr().context("dev: dev-proxy local addr")?;
     // The table is immutable after spawn and every request is a fresh
@@ -38,7 +38,7 @@ pub(super) fn spawn(port: u16, routes: HashMap<String, u16>) -> Result<u16> {
             });
         }
     });
-    Ok(bound.port())
+    Ok(bound)
 }
 
 /// Map a request target `/_m/<slug><rest>` to `(backend_port, <rest>)` with
@@ -221,7 +221,9 @@ mod tests {
             }
         });
 
-        let proxy_port = spawn(0, HashMap::from([("test-mod".to_string(), backend_port)])).unwrap();
+        let proxy_port = spawn(0, HashMap::from([("test-mod".to_string(), backend_port)]))
+            .unwrap()
+            .port();
 
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
         client

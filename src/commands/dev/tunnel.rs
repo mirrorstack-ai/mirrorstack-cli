@@ -285,6 +285,8 @@ struct ErrorPayload {
     message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_id: Option<String>,
 }
 
 /// `rpc.req` payload — mirrors api-platform's `internal/dispatch/ws/frames.go`
@@ -345,6 +347,8 @@ pub(super) enum RegisterError {
         /// platform predates the slug-in-error PR. Callers should
         /// degrade to the /dev list URL when None.
         slug: Option<String>,
+        /// Sent by the platform from api-platform#1042 on; None before that.
+        module_id: Option<String>,
     },
     #[error("module is not owned by you")]
     ModuleNotYours,
@@ -575,7 +579,10 @@ async fn await_register_ack(
                 let err: ErrorPayload =
                     serde_json::from_value(payload).context("dev: deserialize rpc.err")?;
                 return Err(match err.code.as_str() {
-                    "module_dev_mode_off" => RegisterError::ModuleDevModeOff { slug: err.slug },
+                    "module_dev_mode_off" => RegisterError::ModuleDevModeOff {
+                        slug: err.slug,
+                        module_id: err.module_id,
+                    },
                     "module_not_yours" => RegisterError::ModuleNotYours,
                     _ => RegisterError::Rejected {
                         code: err.code,
@@ -986,6 +993,7 @@ async fn relay_rpc_req_inner(
 ) -> std::result::Result<RpcRespPayload, ErrorPayload> {
     let body_bytes: Vec<u8> = match &req.body {
         Some(b64) => STANDARD.decode(b64).map_err(|e| ErrorPayload {
+            module_id: None,
             code: "local_module_unreachable".to_string(),
             message: format!("dev: decode relay request body: {e}"),
             slug: None,
@@ -997,6 +1005,7 @@ async fn relay_rpc_req_inner(
         .method
         .parse::<reqwest::Method>()
         .map_err(|e| ErrorPayload {
+            module_id: None,
             code: "local_module_unreachable".to_string(),
             message: format!("dev: invalid relay method {:?}: {e}", req.method),
             slug: None,
@@ -1045,6 +1054,7 @@ async fn relay_rpc_req_inner(
     }
 
     let resp = builder.send().await.map_err(|e| ErrorPayload {
+        module_id: None,
         code: "local_module_unreachable".to_string(),
         message: format!("dev: local module unreachable: {e}"),
         slug: None,
@@ -1062,6 +1072,7 @@ async fn relay_rpc_req_inner(
     }
 
     let body = resp.bytes().await.map_err(|e| ErrorPayload {
+        module_id: None,
         code: "local_module_malformed_response".to_string(),
         message: format!("dev: read local module response body: {e}"),
         slug: None,
@@ -1074,6 +1085,7 @@ async fn relay_rpc_req_inner(
     // frame size.
     if body.len() > MAX_RELAY_BODY_BYTES {
         return Err(ErrorPayload {
+            module_id: None,
             code: "local_body_too_large".to_string(),
             message: format!(
                 "dev: local module response body ({} bytes) exceeds the {} byte relay cap",
