@@ -199,6 +199,146 @@ impl UtcTime {
     }
 }
 
+/// One parsed cron job: what to call, and when.
+#[derive(Debug, Clone)]
+struct Job {
+    name: String,
+    path: String,
+    schedule: Schedule,
+}
+
+/// Fires a module's declared crons locally, once per UTC minute.
+///
+/// Deliberately per-module and in the module's own supervisor loop: no new
+/// thread, no cross-module coordination, and it stops when the module does.
+pub(crate) struct Ticker {
+    app_id: String,
+    slug: String,
+    base_url: String,
+    platform_token: Option<String>,
+    /// Parsed (schedule, path) pairs, loaded on the first tick and refreshed
+    /// whenever the manifest read succeeds again after a failure.
+    jobs: Option<Vec<Job>>,
+    /// The last UTC minute already fired, so a loop that spins faster than a
+    /// minute cannot fire the same job twice.
+    last_minute: Option<i64>,
+    client: reqwest::blocking::Client,
+}
+
+impl Ticker {
+    pub(crate) fn new(
+        app_id: String,
+        slug: String,
+        port: u16,
+        platform_token: Option<String>,
+    ) -> Self {
+        Self {
+            app_id,
+            slug,
+            base_url: format!("http://127.0.0.1:{port}"),
+            platform_token,
+            jobs: None,
+            last_minute: None,
+            client: reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Fire whatever is due for the UTC minute containing `now_unix`.
+    ///
+    /// Returns the names fired, for the caller to log. Every failure is
+    /// reported and none is fatal: a cron that cannot run must not take the
+    /// developer's module down with it.
+    pub(crate) fn tick(&mut self, now_unix: i64) -> Vec<(String, Result<()>)> {
+        let minute = now_unix.div_euclid(60);
+        if self.last_minute == Some(minute) {
+            return Vec::new();
+        }
+        self.last_minute = Some(minute);
+
+        if self.jobs.is_none() {
+            self.jobs = self.load_jobs();
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            return Vec::new();
+        };
+
+        let due: Vec<Job> = jobs
+            .iter()
+            .filter(|job| job.schedule.matches_minute(now_unix))
+            .cloned()
+            .collect();
+
+        due.into_iter()
+            .map(|job| {
+                let outcome = self.fire(&job.path);
+                (job.name, outcome)
+            })
+            .collect()
+    }
+
+    /// Read the module's manifest and parse every schedule it declares.
+    ///
+    /// A schedule this engine cannot parse is REPORTED and skipped rather than
+    /// silently dropped — an unparsed cron that never fires is the exact
+    /// failure this whole module exists to remove.
+    fn load_jobs(&self) -> Option<Vec<Job>> {
+        let url = format!("{}/__mirrorstack/platform/manifest", self.base_url);
+        let response = self.request(self.client.get(url)).send().ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let manifest: crate::commands::module::capabilities::wire::Manifest =
+            response.json().ok()?;
+        let mut jobs = Vec::new();
+        for schedule in &manifest.schedules {
+            match Schedule::parse(&schedule.cron) {
+                Ok(parsed) => jobs.push(Job {
+                    name: schedule.name.clone(),
+                    path: schedule.path.clone(),
+                    schedule: parsed,
+                }),
+                Err(error) => eprintln!(
+                    "  cron {}/{}: unsupported schedule {:?} — {error}",
+                    self.slug, schedule.name, schedule.cron
+                ),
+            }
+        }
+        Some(jobs)
+    }
+
+    fn fire(&self, path: &str) -> Result<()> {
+        let url = format!("{}{path}", self.base_url);
+        let response = self
+            .request(self.client.post(url))
+            .header("content-length", "0")
+            .send()?;
+        if !response.status().is_success() {
+            return Err(anyhow!("HTTP {}", response.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    /// 🔴 Both headers are required, and each was a wrong turn when missing.
+    /// `MS_PLATFORM_TOKEN_FILE` outranks `MS_INTERNAL_SECRET` in the SDK's
+    /// reader, so the expected header is `X-MS-Platform-Token` — a module logs
+    /// `header_present=false` while a different header IS being sent. And the
+    /// cron is APP-SCOPED: without `X-MS-App-ID` it fails with "outbox dispatch
+    /// requires trusted app context".
+    fn request(
+        &self,
+        builder: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        let builder = builder.header("X-MS-App-ID", &self.app_id);
+        match &self.platform_token {
+            Some(token) => builder.header("X-MS-Platform-Token", token),
+            None => builder,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,145 +510,5 @@ mod tests {
         // Next minute advances the guard.
         assert!(ticker.tick(minute_start + 60).is_empty());
         assert_eq!(ticker.last_minute, Some(minute_start / 60 + 1));
-    }
-}
-
-/// One parsed cron job: what to call, and when.
-#[derive(Debug, Clone)]
-struct Job {
-    name: String,
-    path: String,
-    schedule: Schedule,
-}
-
-/// Fires a module's declared crons locally, once per UTC minute.
-///
-/// Deliberately per-module and in the module's own supervisor loop: no new
-/// thread, no cross-module coordination, and it stops when the module does.
-pub(crate) struct Ticker {
-    app_id: String,
-    slug: String,
-    base_url: String,
-    platform_token: Option<String>,
-    /// Parsed (schedule, path) pairs, loaded on the first tick and refreshed
-    /// whenever the manifest read succeeds again after a failure.
-    jobs: Option<Vec<Job>>,
-    /// The last UTC minute already fired, so a loop that spins faster than a
-    /// minute cannot fire the same job twice.
-    last_minute: Option<i64>,
-    client: reqwest::blocking::Client,
-}
-
-impl Ticker {
-    pub(crate) fn new(
-        app_id: String,
-        slug: String,
-        port: u16,
-        platform_token: Option<String>,
-    ) -> Self {
-        Self {
-            app_id,
-            slug,
-            base_url: format!("http://127.0.0.1:{port}"),
-            platform_token,
-            jobs: None,
-            last_minute: None,
-            client: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
-        }
-    }
-
-    /// Fire whatever is due for the UTC minute containing `now_unix`.
-    ///
-    /// Returns the names fired, for the caller to log. Every failure is
-    /// reported and none is fatal: a cron that cannot run must not take the
-    /// developer's module down with it.
-    pub(crate) fn tick(&mut self, now_unix: i64) -> Vec<(String, Result<()>)> {
-        let minute = now_unix.div_euclid(60);
-        if self.last_minute == Some(minute) {
-            return Vec::new();
-        }
-        self.last_minute = Some(minute);
-
-        if self.jobs.is_none() {
-            self.jobs = self.load_jobs();
-        }
-        let Some(jobs) = self.jobs.as_ref() else {
-            return Vec::new();
-        };
-
-        let due: Vec<Job> = jobs
-            .iter()
-            .filter(|job| job.schedule.matches_minute(now_unix))
-            .cloned()
-            .collect();
-
-        due.into_iter()
-            .map(|job| {
-                let outcome = self.fire(&job.path);
-                (job.name, outcome)
-            })
-            .collect()
-    }
-
-    /// Read the module's manifest and parse every schedule it declares.
-    ///
-    /// A schedule this engine cannot parse is REPORTED and skipped rather than
-    /// silently dropped — an unparsed cron that never fires is the exact
-    /// failure this whole module exists to remove.
-    fn load_jobs(&self) -> Option<Vec<Job>> {
-        let url = format!("{}/__mirrorstack/platform/manifest", self.base_url);
-        let response = self.request(self.client.get(url)).send().ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let manifest: crate::commands::module::capabilities::wire::Manifest =
-            response.json().ok()?;
-        let mut jobs = Vec::new();
-        for schedule in &manifest.schedules {
-            match Schedule::parse(&schedule.cron) {
-                Ok(parsed) => jobs.push(Job {
-                    name: schedule.name.clone(),
-                    path: schedule.path.clone(),
-                    schedule: parsed,
-                }),
-                Err(error) => eprintln!(
-                    "  cron {}/{}: unsupported schedule {:?} — {error}",
-                    self.slug, schedule.name, schedule.cron
-                ),
-            }
-        }
-        Some(jobs)
-    }
-
-    fn fire(&self, path: &str) -> Result<()> {
-        let url = format!("{}{path}", self.base_url);
-        let response = self
-            .request(self.client.post(url))
-            .header("content-length", "0")
-            .send()?;
-        if !response.status().is_success() {
-            return Err(anyhow!("HTTP {}", response.status().as_u16()));
-        }
-        Ok(())
-    }
-
-    /// 🔴 Both headers are required, and each was a wrong turn when missing.
-    /// `MS_PLATFORM_TOKEN_FILE` outranks `MS_INTERNAL_SECRET` in the SDK's
-    /// reader, so the expected header is `X-MS-Platform-Token` — a module logs
-    /// `header_present=false` while a different header IS being sent. And the
-    /// cron is APP-SCOPED: without `X-MS-App-ID` it fails with "outbox dispatch
-    /// requires trusted app context".
-    fn request(
-        &self,
-        builder: reqwest::blocking::RequestBuilder,
-    ) -> reqwest::blocking::RequestBuilder {
-        let builder = builder.header("X-MS-App-ID", &self.app_id);
-        match &self.platform_token {
-            Some(token) => builder.header("X-MS-Platform-Token", token),
-            None => builder,
-        }
     }
 }
