@@ -112,8 +112,8 @@ enum Command {
     Apps(app::AppArgs),
     /// Manage developer modules and inspect their capability surface.
     Module(module::ModuleArgs),
-    /// Run modules locally with supporting services. Scans go.work for
-    /// monorepo mode; falls back to single-module if only main.go exists.
+    /// Run modules locally with supporting services. Runs every module that
+    /// go.work lists; the folder needs a go.work, also for a single module.
     Dev(dev::DevArgs),
     /// Serve a module's review harness on localhost — its real settings or
     /// nav surface in the console's own frame, answered from fixtures.

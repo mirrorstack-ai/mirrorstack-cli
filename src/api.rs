@@ -2171,6 +2171,191 @@ fn unexpected_body_error(resp: Response) -> ApiError {
     }
 }
 
+fn web_bundle_endpoint(apps_base: &str, module_id: &str, version_ref: &str, tail: &str) -> String {
+    format!(
+        "{}/v1/modules/{}/versions/{}/web-bundle{}",
+        apps_base.trim_end_matches('/'),
+        module_id,
+        version_ref,
+        tail
+    )
+}
+
+/// The presign response for a version's web bundle. It carries no expected
+/// size or digest because the CLI declares neither: the platform reads both
+/// off the stored object at finalize.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ModuleWebBundleUpload {
+    /// The presigned PUT. The response also carries version_id/module_id and
+    /// an expiry; the CLI reads none of them — it PUTs immediately and the
+    /// finalize leg re-resolves the version server-side — so they are left
+    /// off this struct rather than parsed and ignored.
+    pub url: String,
+}
+
+/// The finalized public identity of a version's UI bundle. Every field here is
+/// server-read; none of it was sent by this CLI.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ModuleWebBundle {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: i64,
+}
+
+/// POST /v1/modules/{moduleId}/versions/{versionRef}/web-bundle — record the
+/// pending web bundle for the version and mint its presigned PUT. Takes no
+/// body, for the same reason the artifact leg takes none: anything sent here
+/// would be a caller's claim about bytes the server has not seen.
+fn version_client_endpoint(
+    apps_base: &str,
+    module_id: &str,
+    version_ref: &str,
+    tail: &str,
+) -> String {
+    format!(
+        "{}/v1/modules/{}/versions/{}/client{}",
+        apps_base.trim_end_matches('/'),
+        module_id,
+        version_ref,
+        tail
+    )
+}
+
+/// The presign response for a PUBLISHED version's client (core-v2 #742). Like
+/// the web-bundle twin it carries no expected size or digest: the CLI declares
+/// neither, and the platform reads both off the stored object at finalize.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModuleVersionClientUpload {
+    pub url: String,
+}
+
+/// The finalized identity of a published version's client. `revision` is the
+/// string a consumer pins in mirrorstack.modules.json and that
+/// `apps client install --frozen` compares against, so it is carried in the
+/// exact form it is compared in.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModuleVersionClient {
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: i64,
+}
+
+pub fn create_module_version_client_upload(
+    http: &Client,
+    apps_base: &str,
+    access_token: &str,
+    module_id: &str,
+    version_ref: &str,
+) -> Result<ModuleVersionClientUpload, ApiError> {
+    let resp = http
+        .post(version_client_endpoint(
+            apps_base,
+            module_id,
+            version_ref,
+            "",
+        ))
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .send()?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<ModuleVersionClientUpload>()?);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ApiError::Unauthenticated);
+    }
+    Err(envelope_error(resp))
+}
+
+pub fn finalize_module_version_client(
+    http: &Client,
+    apps_base: &str,
+    access_token: &str,
+    module_id: &str,
+    version_ref: &str,
+) -> Result<ModuleVersionClient, ApiError> {
+    let resp = http
+        .post(version_client_endpoint(
+            apps_base,
+            module_id,
+            version_ref,
+            "/finalize",
+        ))
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .send()?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<ModuleVersionClient>()?);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ApiError::Unauthenticated);
+    }
+    Err(envelope_error(resp))
+}
+
+pub fn create_module_web_bundle_upload(
+    http: &Client,
+    apps_base: &str,
+    access_token: &str,
+    module_id: &str,
+    version_ref: &str,
+) -> Result<ModuleWebBundleUpload, ApiError> {
+    let resp = http
+        .post(web_bundle_endpoint(apps_base, module_id, version_ref, ""))
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .send()?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<ModuleWebBundleUpload>()?);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ApiError::Unauthenticated);
+    }
+    Err(envelope_error(resp))
+}
+
+/// POST /v1/modules/{moduleId}/versions/{versionRef}/web-bundle/finalize —
+/// promote the staged upload into the immutable version destination. Also
+/// bodyless: the server HEADs, reads and hashes the object itself.
+pub fn finalize_module_web_bundle(
+    http: &Client,
+    apps_base: &str,
+    access_token: &str,
+    module_id: &str,
+    version_ref: &str,
+) -> Result<ModuleWebBundle, ApiError> {
+    let resp = http
+        .post(web_bundle_endpoint(
+            apps_base,
+            module_id,
+            version_ref,
+            "/finalize",
+        ))
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .send()?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json::<ModuleWebBundle>()?);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ApiError::Unauthenticated);
+    }
+    Err(envelope_error(resp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4565,189 +4750,4 @@ mod tests {
             Err(ApiError::Unauthenticated)
         ));
     }
-}
-
-fn web_bundle_endpoint(apps_base: &str, module_id: &str, version_ref: &str, tail: &str) -> String {
-    format!(
-        "{}/v1/modules/{}/versions/{}/web-bundle{}",
-        apps_base.trim_end_matches('/'),
-        module_id,
-        version_ref,
-        tail
-    )
-}
-
-/// The presign response for a version's web bundle. It carries no expected
-/// size or digest because the CLI declares neither: the platform reads both
-/// off the stored object at finalize.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ModuleWebBundleUpload {
-    /// The presigned PUT. The response also carries version_id/module_id and
-    /// an expiry; the CLI reads none of them — it PUTs immediately and the
-    /// finalize leg re-resolves the version server-side — so they are left
-    /// off this struct rather than parsed and ignored.
-    pub url: String,
-}
-
-/// The finalized public identity of a version's UI bundle. Every field here is
-/// server-read; none of it was sent by this CLI.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ModuleWebBundle {
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub sha256: String,
-    #[serde(default)]
-    pub size_bytes: i64,
-}
-
-/// POST /v1/modules/{moduleId}/versions/{versionRef}/web-bundle — record the
-/// pending web bundle for the version and mint its presigned PUT. Takes no
-/// body, for the same reason the artifact leg takes none: anything sent here
-/// would be a caller's claim about bytes the server has not seen.
-fn version_client_endpoint(
-    apps_base: &str,
-    module_id: &str,
-    version_ref: &str,
-    tail: &str,
-) -> String {
-    format!(
-        "{}/v1/modules/{}/versions/{}/client{}",
-        apps_base.trim_end_matches('/'),
-        module_id,
-        version_ref,
-        tail
-    )
-}
-
-/// The presign response for a PUBLISHED version's client (core-v2 #742). Like
-/// the web-bundle twin it carries no expected size or digest: the CLI declares
-/// neither, and the platform reads both off the stored object at finalize.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ModuleVersionClientUpload {
-    pub url: String,
-}
-
-/// The finalized identity of a published version's client. `revision` is the
-/// string a consumer pins in mirrorstack.modules.json and that
-/// `apps client install --frozen` compares against, so it is carried in the
-/// exact form it is compared in.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ModuleVersionClient {
-    #[serde(default)]
-    pub revision: String,
-    #[serde(default)]
-    pub sha256: String,
-    #[serde(default)]
-    pub size_bytes: i64,
-}
-
-pub fn create_module_version_client_upload(
-    http: &Client,
-    apps_base: &str,
-    access_token: &str,
-    module_id: &str,
-    version_ref: &str,
-) -> Result<ModuleVersionClientUpload, ApiError> {
-    let resp = http
-        .post(version_client_endpoint(
-            apps_base,
-            module_id,
-            version_ref,
-            "",
-        ))
-        .bearer_auth(access_token)
-        .header("Accept", "application/json")
-        .send()?;
-
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp.json::<ModuleVersionClientUpload>()?);
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::Unauthenticated);
-    }
-    Err(envelope_error(resp))
-}
-
-pub fn finalize_module_version_client(
-    http: &Client,
-    apps_base: &str,
-    access_token: &str,
-    module_id: &str,
-    version_ref: &str,
-) -> Result<ModuleVersionClient, ApiError> {
-    let resp = http
-        .post(version_client_endpoint(
-            apps_base,
-            module_id,
-            version_ref,
-            "/finalize",
-        ))
-        .bearer_auth(access_token)
-        .header("Accept", "application/json")
-        .send()?;
-
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp.json::<ModuleVersionClient>()?);
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::Unauthenticated);
-    }
-    Err(envelope_error(resp))
-}
-
-pub fn create_module_web_bundle_upload(
-    http: &Client,
-    apps_base: &str,
-    access_token: &str,
-    module_id: &str,
-    version_ref: &str,
-) -> Result<ModuleWebBundleUpload, ApiError> {
-    let resp = http
-        .post(web_bundle_endpoint(apps_base, module_id, version_ref, ""))
-        .bearer_auth(access_token)
-        .header("Accept", "application/json")
-        .send()?;
-
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp.json::<ModuleWebBundleUpload>()?);
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::Unauthenticated);
-    }
-    Err(envelope_error(resp))
-}
-
-/// POST /v1/modules/{moduleId}/versions/{versionRef}/web-bundle/finalize —
-/// promote the staged upload into the immutable version destination. Also
-/// bodyless: the server HEADs, reads and hashes the object itself.
-pub fn finalize_module_web_bundle(
-    http: &Client,
-    apps_base: &str,
-    access_token: &str,
-    module_id: &str,
-    version_ref: &str,
-) -> Result<ModuleWebBundle, ApiError> {
-    let resp = http
-        .post(web_bundle_endpoint(
-            apps_base,
-            module_id,
-            version_ref,
-            "/finalize",
-        ))
-        .bearer_auth(access_token)
-        .header("Accept", "application/json")
-        .send()?;
-
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp.json::<ModuleWebBundle>()?);
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::Unauthenticated);
-    }
-    Err(envelope_error(resp))
 }

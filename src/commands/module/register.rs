@@ -57,6 +57,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     let mut registered = 0u32;
     let mut skipped = 0u32;
     let mut refused_new = 0u32;
+    let mut failed: Vec<String> = Vec::new();
 
     for rel_dir in &module_dirs {
         let abs_dir = cwd.join(rel_dir);
@@ -64,6 +65,11 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{} skipping {}: {e}", warn_prefix(), rel_dir);
+                // A listed folder without main.go is no module; one that
+                // has it and cannot be read did not get registered.
+                if abs_dir.join("main.go").exists() {
+                    failed.push(rel_dir.to_string());
+                }
                 continue;
             }
         };
@@ -86,6 +92,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
                 rel_dir,
                 meta.slug
             );
+            failed.push(meta.slug.clone());
             continue;
         }
 
@@ -176,6 +183,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
                             warn_prefix(),
                             meta.slug
                         );
+                        failed.push(meta.slug.clone());
                         continue;
                     }
                 }
@@ -183,6 +191,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             Err(ApiError::Unauthenticated) => return Err(session_expired()),
             Err(e) => {
                 eprintln!("{} failed to register {}: {e}", warn_prefix(), meta.slug);
+                failed.push(meta.slug.clone());
                 continue;
             }
         };
@@ -214,9 +223,22 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         registered,
         skipped
     );
+    register_verdict(refused_new, &failed)
+}
+
+/// The command ends with an error when any module it should have registered
+/// was not; a registration the developer declined is not one.
+fn register_verdict(refused_new: u32, failed: &[String]) -> Result<()> {
     if refused_new > 0 {
         return Err(anyhow!(
             "refused to create {refused_new} new module ID(s) while the workspace has unclaimed IDs; use `module rename`, or pass --allow-new only for genuinely brand-new modules"
+        ));
+    }
+    if !failed.is_empty() {
+        return Err(anyhow!(
+            "{} module(s) were not registered: {}",
+            failed.len(),
+            failed.join(", ")
         ));
     }
     Ok(())

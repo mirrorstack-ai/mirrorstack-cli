@@ -45,6 +45,12 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The first `chars` characters of server text, made printable. Counts
+/// characters: a byte position can fall inside one.
+pub fn printable_start(text: &str, chars: usize) -> String {
+    printable(&text.chars().take(chars).collect::<String>())
+}
+
 /// Pretty JSON for the terminal. `serde_json` escapes only what is below
 /// U+0020; the control characters from U+007F to U+009F are escaped here. They
 /// occur only inside strings, so the result is the same JSON.
@@ -73,6 +79,17 @@ pub fn read_capped(resp: Response) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cut_server_value_counts_characters() {
+        // Not a real checksum: a character of two bytes across the cut.
+        let got = super::printable_start("abcdefghijk\u{e9}\u{1b}[2J", 14);
+        assert_eq!(got, "abcdefghijk\u{e9}[");
+        assert_eq!(
+            super::printable_start("abcdefghijk\u{e9}", 12),
+            "abcdefghijk\u{e9}"
+        );
+    }
+
     use super::*;
 
     #[test]
