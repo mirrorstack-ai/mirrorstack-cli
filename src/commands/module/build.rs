@@ -52,6 +52,11 @@ pub struct BuildArgs {
     json: bool,
 }
 
+/// `--api-only` means no client code, and building one needs the network.
+fn builds_client(args: &BuildArgs) -> bool {
+    !args.offline && !args.api_only
+}
+
 struct Outputs {
     receipt: PathBuf,
     artifact: PathBuf,
@@ -84,6 +89,7 @@ pub(super) fn run(args: BuildArgs) -> Result<()> {
 
     let candidate = with_spinner("Building release candidate…", || {
         release_candidate::build(CandidateRequest {
+            build_client: builds_client(&args),
             module_dir: &dir,
             slug: &meta.slug,
             module_id: &module_id,
@@ -273,6 +279,22 @@ mod tests {
         let resolved = prepare_out_dir(&outside, &module).unwrap();
         assert!(resolved.is_dir());
         assert!(resolved.starts_with(fs::canonicalize(root.path()).unwrap()));
+    }
+
+    #[test]
+    fn the_client_is_built_only_with_the_network_and_without_api_only() {
+        let args = |offline, api_only| BuildArgs {
+            dir: None,
+            out: PathBuf::new(),
+            module_id: None,
+            api_only,
+            offline,
+            modcache: None,
+            json: false,
+        };
+        assert!(builds_client(&args(false, false)));
+        assert!(!builds_client(&args(true, false)));
+        assert!(!builds_client(&args(false, true)));
     }
 
     #[test]
